@@ -8,9 +8,12 @@ mod compositor_compile;
 mod compositor_cpu;
 mod compositor_graph;
 mod dynamics;
+#[cfg(unix)]
+mod mcp;
 mod multiplayer;
 mod vulkan_compositor;
 mod vulkan_runtime;
+mod vulkan_soft_body;
 mod vulkan_viewport;
 mod workflow;
 
@@ -89,7 +92,7 @@ use zerofps_assets::{
     save_texture_mip_cache,
 };
 use zerofps_core::{
-    Attribute, AttributeDeclaration, AttributeKey, Component, GeometryTree, NodeId, Quat,
+    Attribute, AttributeDeclaration, AttributeKey, Component, GeometryNode, GeometryTree, NodeId, Quat,
     ReparentMode, Transform, Vec3 as CoreVec3,
 };
 use zerofps_formats::{BundleAsset, ProjectFile, load_zfp, save_zfp};
@@ -100,12 +103,20 @@ use zerofps_voxel::{
 
 use crate::compositor_graph::{CpuGraphExecutor, GraphExecutor};
 use crate::dynamics::{
-    ClothSettings, ClothState, MeshScalarField, PaintMode, SoftBodySettings, SoftBodyState,
-    WindField, heatmap,
+    ClothSettings, ClothState, MeshScalarField, PaintMode, ParticleCollider, SoftBodySettings,
+    SoftBodyState, WindField, directional_surface_friction, heatmap,
 };
 use crate::multiplayer::{MultiplayerClient, MultiplayerEvent};
 
 fn main() -> eframe::Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp-server") {
+        if let Err(error) = mcp::serve_stdio() {
+            eprintln!("ZeroFPS MCP: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let preview_project = std::env::args_os()
         .skip(1)
         .collect::<Vec<_>>()
@@ -155,6 +166,10 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = EditorApp::new(cc);
+            #[cfg(unix)]
+            if preview_project.is_none() {
+                app.set_mcp_enabled(true, &cc.egui_ctx);
+            }
             if let Some(path) = preview_project {
                 app.preview_mode = true;
                 app.load_project_from(path);
@@ -623,6 +638,19 @@ fn mesh_autofix_key() -> AttributeKey {
     AttributeKey::Custom("mesh.autofix".into())
 }
 
+fn soft_body_cage_key() -> AttributeKey {
+    AttributeKey::Custom("dynamics.soft_body.cage_resolution".into())
+}
+
+fn object_gravity_key() -> AttributeKey {
+    AttributeKey::Custom("dynamics.gravity".into())
+}
+
+const SOFT_BODY_SPRING_FORCE: &str = "dynamics.soft_body.spring_force";
+const SOFT_BODY_SPRING_DAMPING: &str = "dynamics.soft_body.spring_damping";
+const MAX_SOFT_BODY_SPRING_FORCE: f32 = 10_000_000.0;
+const MAX_SOFT_BODY_SPRING_DAMPING: f32 = 1000.0;
+
 impl ViewportMode {
     fn label(self) -> &'static str {
         match self {
@@ -673,6 +701,17 @@ struct VoxelPreview {
     counts: VoxelCellCounts,
     resolution: u32,
 }
+
+const VOXEL_RESOLUTIONS: &[(u32, &str)] = &[
+    (8, "mesh.resolution.8"),
+    (12, "mesh.resolution.12"),
+    (16, "mesh.resolution.16"),
+    (24, "mesh.resolution.24"),
+    (32, "mesh.resolution.32"),
+    (64, "mesh.resolution.64"),
+    (128, "mesh.resolution.128"),
+    (256, "mesh.resolution.256"),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum VoxelDisplayMode {
@@ -1100,6 +1139,7 @@ impl NodeSettings {
 struct ObjectSimulationState {
     initial_position: CoreVec3,
     initial_rotation_degrees: CoreVec3,
+    quick_gravity_rest: Option<Transform>,
     position: CoreVec3,
     rotation_degrees: CoreVec3,
     /// Authoritative runtime orientation. Euler angles above are only a UI
@@ -1110,6 +1150,12 @@ struct ObjectSimulationState {
     /// World-space angular momentum (kg m^2 / s).  Angular velocity is
     /// derived from this value through the body's inertia every step.
     angular_momentum: CoreVec3,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RigidSimulationSource {
+    Graph(usize),
+    QuickGravity(NodeId),
 }
 
 #[derive(Clone, Copy)]
@@ -1150,7 +1196,7 @@ struct PlaySnapshot {
     texture_overrides: Vec<MaterialTextureOverride>,
     dynamics_fields: HashMap<NodeId, MeshScalarField>,
     painted_masks: HashMap<NodeId, PaintedMask>,
-    object_simulation_states: HashMap<usize, ObjectSimulationState>,
+    object_simulation_states: HashMap<RigidSimulationSource, ObjectSimulationState>,
     joint_simulation_states: HashMap<NodeId, JointSimulationState>,
     object_clipboard: Option<ObjectClipboard>,
     undo_stack: Vec<GeometryTree>,
@@ -1314,6 +1360,7 @@ struct RenderJob {
     key: DepthCacheKey,
     viewport_size: Vec2,
     triangles: Arc<Vec<PreviewTriangle>>,
+    gpu_soft_bodies: HashMap<NodeId, Arc<vulkan_soft_body::GpuSoftBody>>,
     transform_updates: Arc<HashMap<NodeId, Transform>>,
     max_vram_bytes: u64,
     camera: (f32, f32, f32, f32, CoreVec3, f32, ProjectionMode),
@@ -1808,7 +1855,7 @@ impl DisplayWorker {
                                     Arc::clone(batches)
                                 }
                                 _ => {
-                                    let mut rebuilt = build_vulkan_batches(&job.triangles);
+                                    let mut rebuilt = build_vulkan_batches_with_soft_bodies(&job.triangles, &job.gpu_soft_bodies);
                                     update_vulkan_batch_transforms(
                                         &mut rebuilt,
                                         &job.transform_updates,
@@ -1977,8 +2024,16 @@ impl Drop for DisplayWorker {
     }
 }
 
+#[cfg(test)]
 fn build_vulkan_batches(triangles: &[PreviewTriangle]) -> Vec<vulkan_viewport::GpuBatch> {
-    let mut groups: HashMap<(NodeId, usize, bool, bool), vulkan_viewport::GpuBatch> =
+    build_vulkan_batches_with_soft_bodies(triangles, &HashMap::new())
+}
+
+fn build_vulkan_batches_with_soft_bodies(
+    triangles: &[PreviewTriangle],
+    gpu_soft_bodies: &HashMap<NodeId, Arc<vulkan_soft_body::GpuSoftBody>>,
+) -> Vec<vulkan_viewport::GpuBatch> {
+    let mut groups: HashMap<(NodeId, usize, bool, bool, bool), vulkan_viewport::GpuBatch> =
         HashMap::new();
     for triangle in triangles {
         let key = triangle
@@ -1993,8 +2048,9 @@ fn build_vulkan_batches(triangles: &[PreviewTriangle]) -> Vec<vulkan_viewport::G
             })
             .unwrap_or(0);
         let transparent = matches!(triangle.alpha_mode, MaterialAlphaMode::Blend);
+        let is_cage = triangle.material_name.as_deref() == Some("__voxel_preview");
         let batch = groups
-            .entry((triangle.object_id, key, triangle.casts_shadows, transparent))
+            .entry((triangle.object_id, key, triangle.casts_shadows, transparent, is_cage))
             .or_insert_with(|| vulkan_viewport::GpuBatch {
                 cache_key: triangle
                     .source_texture
@@ -2003,8 +2059,12 @@ fn build_vulkan_batches(triangles: &[PreviewTriangle]) -> Vec<vulkan_viewport::G
                     .unwrap_or(0)
                     ^ 0x9e37_79b9_7f4a_7c15
                     ^ triangle.object_id.slot as u64
-                    ^ ((triangle.object_id.generation as u64) << 32),
-                content_revision: transform_content_revision(triangle.object_transform),
+                    ^ ((triangle.object_id.generation as u64) << 32)
+                    ^ (u64::from(triangle.casts_shadows) << 61)
+                    ^ (u64::from(transparent) << 62)
+                    ^ (u64::from(is_cage) << 63),
+                content_revision: 0,
+                shadow_revision: 0,
                 object_id: triangle.object_id,
                 object_transform: triangle.object_transform,
                 local_bounds_min: CoreVec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
@@ -2018,6 +2078,7 @@ fn build_vulkan_batches(triangles: &[PreviewTriangle]) -> Vec<vulkan_viewport::G
                 texture: triangle.texture.clone(),
                 gpu_texture: triangle.gpu_texture.clone(),
                 transparent,
+                deformation: (!is_cage).then(|| gpu_soft_bodies.get(&triangle.object_id).cloned()).flatten(),
                 vertices: Vec::new(),
             });
         batch.cache_key = batch.cache_key.rotate_left(7)
@@ -2053,7 +2114,7 @@ fn build_vulkan_batches(triangles: &[PreviewTriangle]) -> Vec<vulkan_viewport::G
                     vertex.local_position[0],
                     vertex.local_position[1],
                     vertex.local_position[2],
-                    1.0,
+                    if batch.deformation.is_some() { vertex.source_index as f32 } else { 1.0 },
                 ],
                 normal: [normal[0], normal[1], normal[2], 0.0],
                 uv_color_rg: [vertex.uv[0], vertex.uv[1], vertex.color[0], vertex.color[1]],
@@ -2106,7 +2167,7 @@ fn build_vulkan_batches(triangles: &[PreviewTriangle]) -> Vec<vulkan_viewport::G
     let mut batches = groups
         .into_values()
         .map(|mut batch| {
-            batch.content_revision ^= batch.cache_key.rotate_left(19);
+            batch.refresh_content_revisions();
             batch
         })
         .collect::<Vec<_>>();
@@ -2155,8 +2216,6 @@ fn update_vulkan_batch_transforms(
         let Some(transform) = updates.get(&batch.object_id).copied() else {
             continue;
         };
-        batch.content_revision =
-            transform_content_revision(transform) ^ batch.cache_key.rotate_left(19);
         batch.object_transform = transform;
         for vertex in &mut batch.vertices {
             vertex.object_translation[0] = transform.translation.x;
@@ -2172,6 +2231,7 @@ fn update_vulkan_batch_transforms(
             vertex.object_scale[1] = transform.scale.y;
             vertex.object_scale[2] = transform.scale.z;
         }
+        batch.refresh_content_revisions();
     }
 }
 
@@ -2195,6 +2255,7 @@ struct DepthCacheKey {
     grid_spacing: f32,
     projection: ProjectionMode,
     scene_revision: u64,
+    gpu_dynamics_revision: u64,
     transform_revision: u64,
     texture_revision: u64,
     global_light_enabled: bool,
@@ -2207,6 +2268,12 @@ struct DepthCacheKey {
 }
 
 struct EditorApp {
+    #[cfg(unix)]
+    mcp_bridge: Option<mcp::Bridge>,
+    #[cfg(unix)]
+    mcp_start_error: Option<String>,
+    #[cfg(unix)]
+    mcp_ui: mcp::UiControls,
     scene: EditorScene,
     workspace_tab: WorkspaceTab,
     workflow: workflow::Editor,
@@ -2282,10 +2349,14 @@ struct EditorApp {
     dynamics_fields: HashMap<NodeId, MeshScalarField>,
     dynamics_cloth: HashMap<NodeId, ClothState>,
     dynamics_soft_body: HashMap<NodeId, SoftBodyState>,
+    gpu_soft_body_enabled: bool,
+    gpu_soft_bodies: HashMap<NodeId, Arc<vulkan_soft_body::GpuSoftBody>>,
+    gpu_soft_body_failures: HashSet<NodeId>,
+    gpu_dynamics_revision: u64,
     soft_body_settings: SoftBodySettings,
     soft_body_force_direction: CoreVec3,
     soft_body_force_strength: f32,
-    object_simulation_states: HashMap<usize, ObjectSimulationState>,
+    object_simulation_states: HashMap<RigidSimulationSource, ObjectSimulationState>,
     joint_simulation_states: HashMap<NodeId, JointSimulationState>,
     dynamics_enabled: BTreeSet<NodeId>,
     dynamics_running: bool,
@@ -2326,6 +2397,7 @@ struct EditorApp {
     next_viewport_frame: Instant,
     save_cache_in_file: bool,
     show_grid: bool,
+    show_axis_arrows: bool,
     grid_spacing: f32,
     snap: bool,
     viewport_focused: bool,
@@ -2529,6 +2601,12 @@ impl EditorApp {
             );
         }
         Self {
+            #[cfg(unix)]
+            mcp_bridge: None,
+            #[cfg(unix)]
+            mcp_start_error: None,
+            #[cfg(unix)]
+            mcp_ui: mcp::UiControls::default(),
             scene: EditorScene::default(),
             workspace_tab: WorkspaceTab::Scene,
             workflow: workflow::Editor::default(),
@@ -2605,6 +2683,10 @@ impl EditorApp {
             dynamics_fields: HashMap::new(),
             dynamics_cloth: HashMap::new(),
             dynamics_soft_body: HashMap::new(),
+            gpu_soft_body_enabled: true,
+            gpu_soft_bodies: HashMap::new(),
+            gpu_soft_body_failures: HashSet::new(),
+            gpu_dynamics_revision: 0,
             soft_body_settings: SoftBodySettings::default(),
             soft_body_force_direction: CoreVec3::new(0.0, 0.0, 1.0),
             soft_body_force_strength: 12.0,
@@ -2656,6 +2738,7 @@ impl EditorApp {
             next_viewport_frame: Instant::now(),
             save_cache_in_file: false,
             show_grid: true,
+            show_axis_arrows: false,
             grid_spacing: 1.0,
             snap: false,
             viewport_focused: false,
@@ -2695,7 +2778,7 @@ impl EditorApp {
             imported_assets: builtin_imported_assets(),
             voxel_preview: None,
             voxel_display_mode: VoxelDisplayMode::ObjectOnly,
-            voxel_resolution: 64,
+            voxel_resolution: 12,
             viewport_mode: ViewportMode::Shaded,
             projection_mode: ProjectionMode::Orthographic,
             viewport_color: None,
@@ -2738,8 +2821,7 @@ impl EditorApp {
         self.asset_import_path.clear();
     }
 
-    fn selected_mesh_triangles(&self) -> Option<(NodeId, Vec<VoxelTriangle>)> {
-        let id = self.scene.selected?;
+    fn soft_body_source_mesh(&self, id: NodeId) -> Option<(&MeshAsset, Option<usize>)> {
         let node = self.scene.tree.node(id).ok()?;
         let (path, primitive_filter) = node.components.iter().find_map(|component| {
             let Component::Model { asset, primitive } = component else {
@@ -2752,7 +2834,11 @@ impl EditorApp {
             .iter()
             .find(|asset| asset.path == path)?
             .mesh;
-        let triangles = mesh
+        Some((mesh, primitive_filter))
+    }
+
+    fn cage_source_triangles(mesh: &MeshAsset, primitive_filter: Option<usize>) -> Vec<VoxelTriangle> {
+        mesh
             .primitives
             .iter()
             .enumerate()
@@ -2765,12 +2851,15 @@ impl EditorApp {
                     mesh.vertices.get(indices[2] as usize)?.position,
                 ])
             })
-            .collect::<Vec<_>>();
-        (!triangles.is_empty()).then_some((id, triangles))
+            .collect()
     }
 
     fn compute_selected_voxels(&mut self) {
-        let Some((object_id, triangles)) = self.selected_mesh_triangles() else {
+        let Some((object_id, triangles)) = self.scene.selected.and_then(|id| {
+            let (mesh, primitive) = self.soft_body_source_mesh(id)?;
+            let triangles = Self::cage_source_triangles(mesh, primitive);
+            (!triangles.is_empty()).then_some((id, triangles))
+        }) else {
             self.logs.push(LogEntry {
                 level: "VOXEL",
                 color: Color32::from_rgb(235, 167, 88),
@@ -2802,6 +2891,24 @@ impl EditorApp {
                         return;
                     }
                 };
+                let replacement = if self.dynamics_soft_body.contains_key(&object_id) {
+                    let result = self.soft_body_source_mesh(object_id)
+                        .ok_or_else(|| "Selected mesh asset is not loaded".to_owned())
+                        .and_then(|(mesh, _)| SoftBodyState::new(mesh, &tetrahedral, self.soft_body_settings.clone()));
+                    match result {
+                        Ok(state) => Some(state),
+                        Err(message) => {
+                            self.logs.push(LogEntry {
+                                level: "SOFT BODY",
+                                color: Color32::LIGHT_RED,
+                                message: format!("Could not replace the soft-body cage; the previous cage is still active: {message}"),
+                            });
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let surface = tetrahedral.surface_mesh();
                 let surface_triangles = surface.indices.len() / 3;
                 let tetrahedron_count = tetrahedral.tetrahedra.len();
@@ -2812,15 +2919,24 @@ impl EditorApp {
                     counts,
                     resolution: self.voxel_resolution,
                 });
-                self.dynamics_soft_body.remove(&object_id);
-                self.voxel_display_mode = VoxelDisplayMode::ObjectAndTetrahedral;
+                let rebuilt_soft_body = replacement.is_some();
+                if let Some(state) = replacement {
+                    let _ = self.scene.tree.set_attribute(
+                        object_id, soft_body_cage_key(),
+                        AttributeDeclaration::Value(Attribute::Integer(i64::from(self.voxel_resolution))),
+                    );
+                    self.install_soft_body(object_id, state);
+                    self.project_dirty = true;
+                } else {
+                    self.voxel_display_mode = VoxelDisplayMode::ObjectAndTetrahedral;
+                }
                 self.scene_revision = self.scene_revision.wrapping_add(1);
                 self.viewport_requested_key = None;
                 self.logs.push(LogEntry {
                     level: "VOXEL",
                     color: Color32::from_rgb(112, 210, 156),
                     message: format!(
-                        "Voxelized {} triangles at resolution {}: {} boundary, {} interior cells, {} surface triangles, {} tetrahedra in {:.2} ms.",
+                        "Voxelized {} triangles at resolution {}: {} boundary, {} interior cells, {} surface triangles, {} tetrahedra in {:.2} ms.{}",
                         triangles.len(),
                         self.voxel_resolution,
                         counts.boundary,
@@ -2828,6 +2944,7 @@ impl EditorApp {
                         surface_triangles,
                         tetrahedron_count,
                         started.elapsed().as_secs_f64() * 1_000.0,
+                        if rebuilt_soft_body { " Active soft body rebuilt." } else { "" },
                     ),
                 });
             }
@@ -2936,6 +3053,7 @@ impl EditorApp {
                     for id in rebuild {
                         let _ = self.enable_dynamics_for(id);
                     }
+                    self.restore_saved_soft_bodies();
                     self.asset_loading
                         .insert(completed_path.clone(), "Uploading renderer resources");
                     self.asset_loading_present_revision
@@ -3265,7 +3383,7 @@ impl EditorApp {
             .tree
             .iter()
             .filter_map(|(id, node)| {
-                if self.scene.proto_hidden(id) {
+                if !self.scene.visible(id) || self.scene.proto_hidden(id) {
                     return None;
                 }
                 let (path, primitive) =
@@ -3292,7 +3410,7 @@ impl EditorApp {
             .sum::<usize>();
         let mut output = Vec::with_capacity(total_scene_triangles);
         for (id, node) in self.scene.tree.iter() {
-            if self.scene.proto_hidden(id) {
+            if !self.scene.visible(id) || self.scene.proto_hidden(id) {
                 continue;
             }
             if self.voxel_display_mode == VoxelDisplayMode::TetrahedralOnly
@@ -3323,12 +3441,13 @@ impl EditorApp {
                     _ => None,
                 })
                 .unwrap_or(true);
+            let soft_body = self.dynamics_soft_body.get(&id);
             let Some(asset) = self
                 .imported_assets
                 .iter()
                 .find(|asset| asset.path == path)
                 .map(|asset| {
-                    if mesh_autofix {
+                    if mesh_autofix && soft_body.is_none() {
                         &asset.autofixed_mesh
                     } else {
                         &asset.mesh
@@ -3388,9 +3507,9 @@ impl EditorApp {
                     _ => None,
                 })
                 .unwrap_or([1.0; 4]);
-            let deformation = self
-                .dynamics_soft_body
-                .get(&id)
+            // The soft-body snapshot is indexed by the source mesh used to
+            // build its bindings. Autofix may produce a different surface.
+            let deformation = soft_body
                 .map(|soft_body| &soft_body.snapshot)
                 .or_else(|| self.dynamics_cloth.get(&id).map(|cloth| &cloth.snapshot));
             let field = self.dynamics_fields.get(&id);
@@ -3564,6 +3683,8 @@ impl EditorApp {
         }
         if self.voxel_display_mode != VoxelDisplayMode::ObjectOnly
             && let Some(voxels) = &self.voxel_preview
+            && self.scene.visible(voxels.object_id)
+            && !self.scene.proto_hidden(voxels.object_id)
             && let Ok(node) = self.scene.tree.node(voxels.object_id)
         {
             let transform = node.global_transform();
@@ -4009,7 +4130,7 @@ impl EditorApp {
         ));
     }
 
-    fn load_project_from(&mut self, path: PathBuf) {
+    fn load_project_from(&mut self, path: PathBuf) -> bool {
         let cache_name = path
             .file_stem()
             .and_then(|name| name.to_str())
@@ -4022,6 +4143,12 @@ impl EditorApp {
                 let project = bundle.project;
                 self.apply_project_properties(&project);
                 self.scene.tree = project.scene.geometry;
+                self.set_dynamics_running(false);
+                self.dynamics_time = 0.0;
+                self.object_simulation_states.clear();
+                self.joint_simulation_states.clear();
+                self.voxel_preview = None;
+                self.voxel_display_mode = VoxelDisplayMode::ObjectOnly;
                 self.compositor_texture_overrides.clear();
                 self.scene.selected = self.scene.tree.roots().first().copied();
                 let referenced_assets: BTreeSet<String> = self
@@ -4043,6 +4170,7 @@ impl EditorApp {
                 for id in self.dynamics_enabled.clone() {
                     let _ = self.enable_dynamics_for(id);
                 }
+                self.restore_saved_soft_bodies();
                 self.project_dirty = false;
                 self.project_has_destination = true;
                 self.project_path = path;
@@ -4051,6 +4179,7 @@ impl EditorApp {
                     color: Color32::from_rgb(103, 191, 255),
                     message: format!("Loaded {}", self.project_path.display()),
                 });
+                true
             }
             Err(error) => {
                 let message = format!("Could not open `{}`.\n\n{}", path.display(), error);
@@ -4060,6 +4189,7 @@ impl EditorApp {
                     color: Color32::from_rgb(235, 91, 91),
                     message: format!("Could not load project: {error}"),
                 });
+                false
             }
         }
     }
@@ -4094,10 +4224,17 @@ impl EditorApp {
     }
 
     fn project_bundle(&self) -> (Result<ProjectFile, String>, Vec<BundleAsset>) {
-        let mut project = ProjectFile::new("ZeroFPS Project", "Scene 01", self.scene.tree.clone());
+        let mut authored_tree = self.scene.tree.clone();
+        for (&source, state) in &self.object_simulation_states {
+            if let RigidSimulationSource::QuickGravity(id) = source {
+                Self::restore_rigid_pose(&mut authored_tree, id, state);
+            }
+        }
+        let mut project = ProjectFile::new("ZeroFPS Project", "Scene 01", authored_tree);
         for (key, value) in [
             ("editor.grid_spacing", self.grid_spacing.to_string()),
             ("editor.show_grid", self.show_grid.to_string()),
+            ("editor.show_axis_arrows", self.show_axis_arrows.to_string()),
             (
                 "editor.global_light_enabled",
                 self.global_light_enabled.to_string(),
@@ -4116,6 +4253,10 @@ impl EditorApp {
             ),
             ("editor.target_fps", self.target_fps.to_string()),
             ("editor.max_vram_gb", self.max_vram_gb.to_string()),
+            (
+                "editor.gpu_soft_body",
+                self.gpu_soft_body_enabled.to_string(),
+            ),
             ("multiplayer.server_url", self.server_url.clone()),
             ("multiplayer.lobby", self.server_lobby.clone()),
             ("multiplayer.username", self.server_player.clone()),
@@ -4929,6 +5070,10 @@ impl EditorApp {
         {
             self.show_grid = value;
         }
+        self.show_axis_arrows = properties
+            .get("editor.show_axis_arrows")
+            .and_then(|value| value.parse::<bool>().ok())
+            .unwrap_or(false);
         if let Some(value) = properties
             .get("editor.global_light_enabled")
             .and_then(|value| value.parse::<bool>().ok())
@@ -4973,6 +5118,10 @@ impl EditorApp {
             .and_then(|value| value.parse::<f32>().ok())
             .map(sanitize_max_vram_gb)
             .unwrap_or(self.max_vram_gb);
+        self.gpu_soft_body_enabled = properties
+            .get("editor.gpu_soft_body")
+            .and_then(|value| value.parse::<bool>().ok())
+            .unwrap_or(true);
         self.server_url = properties
             .get("multiplayer.server_url")
             .cloned()
@@ -5199,6 +5348,8 @@ impl EditorApp {
         }
         self.dynamics_cloth.clear();
         self.dynamics_soft_body.clear();
+        self.gpu_soft_bodies.clear();
+        self.gpu_soft_body_failures.clear();
         let unsigned = |key: &str| {
             properties
                 .get(key)
@@ -7146,7 +7297,7 @@ impl EditorApp {
                 node.settings_object_name = Some(name);
             }
             if kind == 27 {
-                self.object_simulation_states.remove(&node_id);
+                self.object_simulation_states.remove(&RigidSimulationSource::Graph(node_id));
             }
             if kind == 14 {
                 self.invalidate_all_object_handles();
@@ -7267,6 +7418,8 @@ impl EditorApp {
             self.project_dirty = snapshot.project_dirty;
             self.dynamics_cloth.clear();
             self.dynamics_soft_body.clear();
+            self.gpu_soft_bodies.clear();
+            self.gpu_soft_body_failures.clear();
             self.compositor_eval_cache.clear();
             self.compositor_gpu_cache.clear();
             self.compositor_graph_queue.clear();
@@ -7472,6 +7625,8 @@ impl EditorApp {
                         ui.small("Manual editor connection · username is unique inside the selected lobby");
                     });
                     ui.menu_button("Settings", |ui| {
+                        #[cfg(unix)]
+                        self.mcp_settings_ui(ui);
                         ui.strong("Device");
                         let previous_device = self.render_device;
                         egui::ComboBox::from_id_salt("settings_render_device")
@@ -7489,6 +7644,9 @@ impl EditorApp {
                                 );
                             });
                         if self.render_device != previous_device {
+                            if self.gpu_soft_body_enabled {
+                                self.reset_soft_body_backend();
+                            }
                             self.compositor_eval_cache.clear();
                             self.compositor_gpu_cache.clear();
                             if self.render_device == RenderDevice::Cpu {
@@ -7508,6 +7666,18 @@ impl EditorApp {
                             }
                             RenderDevice::Cpu => "Portable reference renderer + compositor",
                         });
+                        let gpu_soft_body_changed = ui
+                            .add_enabled(
+                                self.render_device == RenderDevice::Vulkan,
+                                egui::Checkbox::new(&mut self.gpu_soft_body_enabled, "GPU Soft Body"),
+                            )
+                            .on_disabled_hover_text("Available in Vulkan mode.")
+                            .on_hover_text("Switching solvers restarts soft bodies from rest.")
+                            .changed();
+                        if gpu_soft_body_changed {
+                            self.reset_soft_body_backend();
+                            self.project_dirty = true;
+                        }
                         ui.horizontal(|ui| {
                             ui.label("Max VRAM");
                             let previous = self.max_vram_gb;
@@ -7700,11 +7870,14 @@ impl EditorApp {
                             RenderDevice::Vulkan => "Vulkan GPU rendering and compositing",
                             RenderDevice::Cpu => "CPU reference rendering and compositing",
                         });
+                        #[cfg(unix)]
+                        self.mcp_status_badge(ui);
                     });
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.workspace_tab, WorkspaceTab::Scene, "Scene");
+                    let scene_tab = ui.selectable_value(&mut self.workspace_tab, WorkspaceTab::Scene, "Scene");
+                    self.observe_ui_control("workspace.scene", "Scene", &scene_tab);
                     ui.selectable_value(
                         &mut self.workspace_tab,
                         WorkspaceTab::Object,
@@ -7746,98 +7919,14 @@ impl EditorApp {
                             self.project_dirty = true;
                             ui.ctx().request_repaint();
                         }
-                        ui.separator();
-                        egui::ComboBox::from_id_salt("voxel_resolution")
-                            .selected_text(format!("Voxels: {}", self.voxel_resolution))
-                            .show_ui(ui, |ui| {
-                                for resolution in [32, 64, 128, 256] {
-                                    ui.selectable_value(
-                                        &mut self.voxel_resolution,
-                                        resolution,
-                                        resolution.to_string(),
-                                    );
-                                }
-                            });
-                        if ui
-                            .button("Tetrahedralize")
-                            .on_hover_text(
-                                "Build an object-sized tetrahedral volume from occupied voxels",
-                            )
-                            .clicked()
-                        {
-                            self.compute_selected_voxels();
+                        let axes = ui
+                            .toggle_value(&mut self.show_axis_arrows, "XYZ")
+                            .on_hover_text("Show or hide the three X/Y/Z arrows");
+                        self.observe_ui_control("viewport.axis_arrows", "XYZ", &axes);
+                        if axes.changed() {
+                            self.project_dirty = true;
                             ui.ctx().request_repaint();
                         }
-                        if ui
-                            .add_enabled(
-                                self.voxel_preview.is_some(),
-                                egui::Button::new(self.voxel_display_mode.label()),
-                            )
-                            .on_hover_text(
-                                "Cycle between object only, object plus tetrahedral mesh, and tetrahedral mesh only",
-                            )
-                            .clicked()
-                        {
-                            self.voxel_display_mode = self.voxel_display_mode.next();
-                            self.scene_revision = self.scene_revision.wrapping_add(1);
-                            self.viewport_requested_key = None;
-                            ui.ctx().request_repaint();
-                        }
-                        if let Some(voxels) = &self.voxel_preview {
-                            ui.small(format!(
-                                "B{} I{} T{}",
-                                voxels.counts.boundary,
-                                voxels.counts.interior,
-                                voxels.tetrahedral.tetrahedra.len(),
-                            ))
-                            .on_hover_text(format!(
-                                "Resolution {} · {} rendered triangles · {} tetrahedra · {} shared volume vertices",
-                                voxels.resolution,
-                                voxels.surface.indices.len() / 3,
-                                voxels.tetrahedral.tetrahedra.len(),
-                                voxels.tetrahedral.positions.len(),
-                            ));
-                        }
-                        ui.separator();
-                        if ui
-                            .button(if self.dynamics_running {
-                                "Ⅱ Simulation"
-                            } else {
-                                "▶ Simulation"
-                            })
-                            .on_hover_text("Run or pause the Scene dynamics graphs")
-                            .clicked()
-                        {
-                            self.dynamics_running = !self.dynamics_running;
-                            self.dynamics_single_step = false;
-                            self.dynamics_accumulator = 0.0;
-                            self.dynamics_last_tick = Instant::now();
-                        }
-                        if ui
-                            .add_enabled(!self.dynamics_running, egui::Button::new("Step"))
-                            .on_hover_text("Advance one fixed 1/60 s simulation step")
-                            .clicked()
-                        {
-                            self.dynamics_single_step = true;
-                        }
-                        if ui.button("Reset Sim").clicked() {
-                            self.dynamics_running = false;
-                            self.dynamics_single_step = false;
-                            self.reset_dynamics();
-                        }
-                        let graph_count = self
-                            .scene
-                            .tree
-                            .iter()
-                            .enumerate()
-                            .filter(|(index, _)| self.spring_graph_nodes(*index).is_some())
-                            .count();
-                        ui.label(
-                            RichText::new(format!("{:.2}s · {graph_count}", self.dynamics_time))
-                                .weak()
-                                .small(),
-                        )
-                        .on_hover_text("Simulation time · executable object graphs");
                     } else if matches!(self.workspace_tab, WorkspaceTab::Object | WorkspaceTab::Compositing) {
                         ui.label(RichText::new("Object Graph").weak().small());
                         if ui.button("Frame All").clicked() {
@@ -7911,6 +8000,113 @@ impl EditorApp {
                     });
                 });
             });
+        if self.workspace_tab == WorkspaceTab::Scene {
+            egui::TopBottomPanel::top("scene_simulation_bar")
+                .frame(panel_frame(Color32::from_rgb(25, 27, 34)))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let simulation = ui
+                            .button(if self.dynamics_running {
+                                "Ⅱ Simulation"
+                            } else {
+                                "▶ Simulation"
+                            })
+                            .on_hover_text("Resume or pause at the current simulation time");
+                        if self.observe_ui_control("simulation.toggle", "Simulation", &simulation) {
+                            self.set_dynamics_running(!self.dynamics_running);
+                        }
+                        let replay = ui
+                            .button("↻ Replay")
+                            .on_hover_text("Restore the starting pose and run from time zero");
+                        if self.observe_ui_control("simulation.replay", "Replay", &replay) {
+                            self.replay_dynamics();
+                        }
+                        let step = ui
+                            .add_enabled(!self.dynamics_running, egui::Button::new("Step"))
+                            .on_hover_text("Advance one fixed 1/60 s simulation step");
+                        if self.observe_ui_control("simulation.step", "Step", &step) {
+                            self.dynamics_single_step = true;
+                        }
+                        let reset = ui.button("Reset Sim");
+                        if self.observe_ui_control("simulation.reset", "Reset Sim", &reset) {
+                            self.set_dynamics_running(false);
+                            self.reset_dynamics();
+                        }
+                        let graph_count = self
+                            .scene
+                            .tree
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| self.spring_graph_nodes(*index).is_some())
+                            .count();
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.2}s · {} soft · {} graphs",
+                                self.dynamics_time, self.dynamics_soft_body.len(), graph_count,
+                            ))
+                                .weak()
+                                .small(),
+                        )
+                        .on_hover_text("Simulation time · enabled soft bodies · executable deformable graphs");
+                        ui.separator();
+                        let resolution = egui::ComboBox::from_id_salt("voxel_resolution")
+                            .selected_text(format!("Voxels: {}", self.voxel_resolution))
+                            .show_ui(ui, |ui| {
+                                for &(resolution, control) in VOXEL_RESOLUTIONS {
+                                    let response = ui.selectable_value(
+                                        &mut self.voxel_resolution,
+                                        resolution,
+                                        resolution.to_string(),
+                                    );
+                                    self.observe_ui_control(control, "Voxel resolution option", &response);
+                                    if response.clicked() {
+                                        ui.memory_mut(|memory| memory.close_popup());
+                                    }
+                                }
+                            })
+                            .response;
+                        self.observe_ui_control("mesh.voxel_resolution", "Voxels", &resolution);
+                        let tetrahedralize = ui
+                            .button("Tetrahedralize")
+                            .on_hover_text(
+                                "Build an object-sized tetrahedral volume from occupied voxels",
+                            );
+                        if self.observe_ui_control("mesh.tetrahedralize", "Tetrahedralize", &tetrahedralize) {
+                            self.compute_selected_voxels();
+                            ui.ctx().request_repaint();
+                        }
+                        let mesh_display = ui
+                            .add_enabled(
+                                self.voxel_preview.is_some(),
+                                egui::Button::new(self.voxel_display_mode.label()),
+                            )
+                            .on_hover_text(
+                                "Cycle between object only, object plus tetrahedral mesh, and tetrahedral mesh only",
+                            );
+                        if self.observe_ui_control("mesh.display_mode", "Mesh display mode", &mesh_display) {
+                            self.voxel_display_mode = self.voxel_display_mode.next();
+                            self.scene_revision = self.scene_revision.wrapping_add(1);
+                            self.viewport_requested_key = None;
+                            ui.ctx().request_repaint();
+                        }
+                        if let Some(voxels) = &self.voxel_preview {
+                            ui.small(format!(
+                                "B{} I{} T{}",
+                                voxels.counts.boundary,
+                                voxels.counts.interior,
+                                voxels.tetrahedral.tetrahedra.len(),
+                            ))
+                            .on_hover_text(format!(
+                                "Resolution {} · {} rendered triangles · {} tetrahedra · {} shared volume vertices",
+                                voxels.resolution,
+                                voxels.surface.indices.len() / 3,
+                                voxels.tetrahedral.tetrahedra.len(),
+                                voxels.tetrahedral.positions.len(),
+                            ));
+                        }
+                    });
+                });
+        }
         if matches!(
             previous_workspace,
             WorkspaceTab::Object | WorkspaceTab::Compositing
@@ -8542,6 +8738,8 @@ impl EditorApp {
         self.dynamics_fields.retain(|id, _| !id_set.contains(id));
         self.dynamics_cloth.retain(|id, _| !id_set.contains(id));
         self.dynamics_soft_body.retain(|id, _| !id_set.contains(id));
+        self.gpu_soft_bodies.retain(|id, _| !id_set.contains(id));
+        self.gpu_soft_body_failures.retain(|id| !id_set.contains(id));
         self.painted_masks.retain(|id, _| !id_set.contains(id));
         self.compositor_texture_overrides
             .retain(|entry| !id_set.contains(&entry.target));
@@ -8708,7 +8906,9 @@ impl EditorApp {
                                 });
                             let mut visible = self.scene.visible(id);
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut visible, "").changed() {
+                                let visibility = ui.checkbox(&mut visible, "");
+                                self.observe_ui_control("object.visibility", "Object visibility", &visibility);
+                                if visibility.changed() {
                                     let _ = self.scene.tree.set_attribute(
                                         id,
                                         AttributeKey::Visible,
@@ -8784,6 +8984,25 @@ impl EditorApp {
                             {
                                 let _ = self.scene.tree.set_local_transform(id, transform);
                                 changed = true;
+                            }
+                            let soft_body = self.dynamics_soft_body.contains_key(&id);
+                            if soft_body || self.quick_gravity_primitive(id).is_some() {
+                                let graph_driven = !soft_body
+                                    && (self.graph_controls_motion(id)
+                                        || self.dynamics_enabled.contains(&id));
+                                let mut gravity = self.object_gravity(id)
+                                    .unwrap_or(soft_body && self.soft_body_settings.gravity);
+                                let response = ui.add_enabled(
+                                    !graph_driven,
+                                    egui::Checkbox::new(&mut gravity, "Gravity"),
+                                )
+                                .on_disabled_hover_text("This object's motion is controlled by its dynamics graph.")
+                                .on_hover_text("Apply world gravity when simulation runs. A static floor needs a collider.");
+                                self.observe_ui_control("object.gravity", "Gravity", &response);
+                                if response.changed() {
+                                    self.set_object_gravity(id, gravity);
+                                    changed = true;
+                                }
                             }
                             if let Some((
                                 ref mut intensity,
@@ -9598,10 +9817,11 @@ impl EditorApp {
                                         return;
                                     }
                                     let mut soft_enabled = self.dynamics_soft_body.contains_key(&id);
-                                    if ui
-                                        .checkbox(&mut soft_enabled, "Enable tetrahedral soft body")
-                                        .changed()
-                                    {
+                                    let checkbox = ui.checkbox(
+                                        &mut soft_enabled, "Enable tetrahedral soft body",
+                                    );
+                                    self.observe_ui_control("soft_body.enable", "Enable tetrahedral soft body", &checkbox);
+                                    if checkbox.changed() {
                                         if soft_enabled {
                                             if let Err(message) = self.enable_soft_body_for(id) {
                                                 self.logs.push(LogEntry {
@@ -9611,21 +9831,25 @@ impl EditorApp {
                                                 });
                                             }
                                         } else {
-                                            self.dynamics_soft_body.remove(&id);
-                                            self.scene_revision =
-                                                self.scene_revision.wrapping_add(1);
+                                            self.disable_soft_body_for(id);
                                         }
                                     }
-                                    if let Some((particle_count, tetrahedron_count)) = self
-                                        .dynamics_soft_body
-                                        .get(&id)
-                                        .map(|state| {
-                                            (state.particle_count(), state.tetrahedron_count())
-                                        })
-                                    {
+                                    if let Some(state) = self.dynamics_soft_body.get(&id) {
                                         ui.small(format!(
-                                            "{particle_count} particles · {tetrahedron_count} volume constraints"
+                                            "{} render vertices · {} cage particles",
+                                            state.render_vertex_count(), state.particle_count()
                                         ));
+                                        ui.small(format!("{} cage tetrahedra", state.tetrahedron_count()));
+                                        if self.gpu_soft_bodies.contains_key(&id) {
+                                            ui.small(format!("{} contact points · GPU solver", state.collision_point_count()));
+                                        } else {
+                                            ui.small(format!(
+                                                "{} contact points · {} touching",
+                                                state.collision_point_count(), state.contacting_point_count()
+                                            ));
+                                        }
+                                        ui.small(format!("{} rigid colliders in scene", self.soft_body_scene_colliders().count()))
+                                            .on_hover_text("Box and Flat colliders considered by the soft-body solver");
                                         ui.horizontal(|ui| {
                                             if ui.button("Paint force texture").clicked() {
                                                 self.ensure_painted_texture(id);
@@ -9670,7 +9894,7 @@ impl EditorApp {
                                                 &mut self.soft_body_settings.damping,
                                                 0.0..=0.5,
                                             )
-                                            .text("Damping"),
+                                            .text("Global drag"),
                                         );
                                         ui.add(
                                             egui::Slider::new(
@@ -9679,14 +9903,28 @@ impl EditorApp {
                                             )
                                             .text("Solver iterations"),
                                         );
-                                        ui.add(
-                                            egui::DragValue::new(
-                                                &mut self.soft_body_settings.edge_compliance,
-                                            )
-                                            .speed(0.000_001)
-                                            .range(0.0..=0.01)
-                                            .prefix("Edge compliance "),
-                                        );
+                                        let settings = self.scene.tree.node(id)
+                                            .map(|node| Self::soft_body_settings_for_node(node, &self.soft_body_settings))
+                                            .unwrap_or_else(|_| self.soft_body_settings.clone());
+                                        let mut spring_force = settings.edge_compliance.recip()
+                                            .clamp(0.0, MAX_SOFT_BODY_SPRING_FORCE);
+                                        let mut spring_damping = settings.spring_damping;
+                                        if ui.add(egui::Slider::new(&mut spring_force, 0.0..=MAX_SOFT_BODY_SPRING_FORCE)
+                                            .logarithmic(true).text("Spring force"))
+                                            .on_hover_text("Stiffness per tetrahedral edge. Zero disables the edge springs.")
+                                            .changed()
+                                        {
+                                            self.set_soft_body_parameter(id, SOFT_BODY_SPRING_FORCE, spring_force);
+                                            changed = true;
+                                        }
+                                        if ui.add(egui::DragValue::new(&mut spring_damping)
+                                            .speed(0.05).range(0.0..=MAX_SOFT_BODY_SPRING_DAMPING).prefix("Spring damping "))
+                                            .on_hover_text("Dissipates relative motion along each edge, without slowing a rigid translation.")
+                                            .changed()
+                                        {
+                                            self.set_soft_body_parameter(id, SOFT_BODY_SPRING_DAMPING, spring_damping);
+                                            changed = true;
+                                        }
                                         ui.add(
                                             egui::DragValue::new(
                                                 &mut self.soft_body_settings.volume_compliance,
@@ -9695,7 +9933,6 @@ impl EditorApp {
                                             .range(0.0..=0.01)
                                             .prefix("Volume compliance "),
                                         );
-                                        ui.checkbox(&mut self.soft_body_settings.gravity, "Gravity");
                                         ui.checkbox(
                                             &mut self.soft_body_settings.anchor_bottom,
                                             "Anchor bottom 6%",
@@ -11092,7 +11329,7 @@ impl EditorApp {
                 .ok_or_else(|| "could not evaluate the XYZ value".into()),
             NodeSettings::ObjectSimulator { .. } => self
                 .object_simulation_states
-                .get(&node_id)
+                .get(&RigidSimulationSource::Graph(node_id))
                 .map(|state| {
                     let value = if output == 0 {
                         state.position
@@ -11296,7 +11533,7 @@ impl EditorApp {
                         }
                     }
                     Some(NodeSettings::ObjectSimulator { .. }) => {
-                        if let Some(state) = self.object_simulation_states.get(&source) {
+                        if let Some(state) = self.object_simulation_states.get(&RigidSimulationSource::Graph(source)) {
                             transform.translation = state.position;
                         }
                     }
@@ -11314,7 +11551,7 @@ impl EditorApp {
                         .transform_vector_value(source)
                         .map(|(value, _)| CoreVec3::new(value[0], value[1], value[2])),
                     Some(NodeSettings::ObjectSimulator { .. }) if source_output == 1 => {
-                        if let Some(state) = self.object_simulation_states.get(&source) {
+                        if let Some(state) = self.object_simulation_states.get(&RigidSimulationSource::Graph(source)) {
                             transform.rotation = state.orientation;
                         }
                         None
@@ -11350,6 +11587,10 @@ impl EditorApp {
                 changed_ids.push(id);
             }
         }
+        self.invalidate_runtime_transforms(changed_ids);
+    }
+
+    fn invalidate_runtime_transforms(&mut self, changed_ids: Vec<NodeId>) {
         if !changed_ids.is_empty() {
             if self.render_device == RenderDevice::Vulkan {
                 let mut stack = changed_ids;
@@ -12517,7 +12758,6 @@ impl EditorApp {
     }
 
     fn enable_dynamics_for(&mut self, id: NodeId) -> Result<(), String> {
-        self.dynamics_soft_body.remove(&id);
         let path = self
             .scene
             .tree
@@ -12548,48 +12788,205 @@ impl EditorApp {
             ClothState::new(mesh, &field, self.dynamics_settings.clone()),
         );
         self.dynamics_enabled.insert(id);
+        self.disable_soft_body_for(id);
         self.scene_revision = self.scene_revision.wrapping_add(1);
         self.project_dirty = true;
         Ok(())
     }
 
     fn enable_soft_body_for(&mut self, id: NodeId) -> Result<(), String> {
-        let tetrahedral = self
+        let preview = self
             .voxel_preview
             .as_ref()
             .filter(|preview| preview.object_id == id)
-            .map(|preview| preview.tetrahedral.clone())
             .ok_or_else(|| {
                 "Tetrahedralize the selected object before enabling soft body".to_owned()
             })?;
-        let path = self
-            .scene
-            .tree
-            .node(id)
-            .ok()
-            .and_then(|node| {
-                node.components
-                    .iter()
-                    .find_map(|component| match component {
-                        Component::Model { asset, .. } => Some(asset.clone()),
-                        _ => None,
-                    })
-            })
-            .ok_or_else(|| "Selected object has no mesh".to_owned())?;
-        let mesh = self
-            .imported_assets
-            .iter()
-            .find(|asset| asset.path == path)
-            .map(|asset| asset.mesh.clone())
+        let resolution = preview.resolution;
+        let (mesh, _) = self.soft_body_source_mesh(id)
             .ok_or_else(|| "Selected mesh asset is not loaded".to_owned())?;
+        let state = SoftBodyState::new(mesh, &preview.tetrahedral, self.soft_body_settings.clone())?;
+        self.scene.tree.set_attribute(id, soft_body_cage_key(),
+            AttributeDeclaration::Value(Attribute::Integer(i64::from(resolution))))
+            .map_err(|error| error.to_string())?;
         self.ensure_painted_texture(id);
-        let state = SoftBodyState::new(&mesh, &tetrahedral, self.soft_body_settings.clone())?;
+        self.install_soft_body(id, state);
+        self.project_dirty = true;
+        Ok(())
+    }
+
+    fn install_soft_body(&mut self, id: NodeId, state: SoftBodyState) {
+        if let Some(rigid) = self.object_simulation_states.remove(&RigidSimulationSource::QuickGravity(id)) {
+            Self::restore_rigid_pose(&mut self.scene.tree, id, &rigid);
+        }
+        self.gpu_soft_bodies.remove(&id);
+        self.gpu_soft_body_failures.remove(&id);
         self.dynamics_cloth.remove(&id);
         self.dynamics_enabled.remove(&id);
         self.dynamics_soft_body.insert(id, state);
+        // The fitted tetrahedral shell is a rest-pose diagnostic. Switch to
+        // the simulated surface so the static shell cannot obscure motion.
+        self.voxel_display_mode = VoxelDisplayMode::ObjectOnly;
         self.scene_revision = self.scene_revision.wrapping_add(1);
-        self.project_dirty = true;
-        Ok(())
+    }
+
+    fn disable_soft_body_for(&mut self, id: NodeId) {
+        self.gpu_soft_bodies.remove(&id);
+        self.gpu_soft_body_failures.remove(&id);
+        let configured = self.scene.tree.clear_attribute(id, &soft_body_cage_key()).is_ok_and(|value| value.is_some());
+        if self.dynamics_soft_body.remove(&id).is_some() || configured {
+            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.project_dirty = true;
+        }
+    }
+
+    fn restore_saved_soft_bodies(&mut self) {
+        let key = soft_body_cage_key();
+        let configured: Vec<_> = self.scene.tree.iter().filter_map(|(id, node)| {
+            if self.dynamics_soft_body.contains_key(&id) {
+                return None;
+            }
+            let AttributeDeclaration::Value(Attribute::Integer(resolution)) = node.declaration(&key)? else {
+                return None;
+            };
+            let resolution = u32::try_from(*resolution).ok().filter(|resolution| {
+                VOXEL_RESOLUTIONS.iter().any(|&(option, _)| option == *resolution)
+            })?;
+            Some((id, resolution))
+        }).collect();
+        for (id, resolution) in configured {
+            let Some((mesh, primitive)) = self.soft_body_source_mesh(id) else { continue };
+            let triangles = Self::cage_source_triangles(mesh, primitive);
+            let result = voxelize(&triangles, VoxelizeOptions {
+                longest_axis_cells: resolution, padding: 2,
+            }).and_then(|grid| grid.fitted_tetrahedral_mesh(&triangles))
+                .map_err(|error| error.to_string())
+                .and_then(|cage| SoftBodyState::new(mesh, &cage, self.soft_body_settings.clone()));
+            match result {
+                Ok(state) => self.install_soft_body(id, state),
+                Err(message) => self.logs.push(LogEntry {
+                    level: "SOFT BODY",
+                    color: Color32::LIGHT_RED,
+                    message: format!("Could not restore saved soft body: {message}"),
+                }),
+            }
+        }
+    }
+
+    fn soft_body_scene_colliders(&self) -> impl Iterator<Item = ParticleCollider> + '_ {
+        self.scene.tree.iter()
+            .filter(|(id, _)| self.scene.participates_in_physics(*id))
+            .filter(|(id, _)| !self.dynamics_soft_body.keys().any(|root| {
+                node_is_in_subtree(&self.scene.tree, *root, *id)
+            }))
+            .flat_map(|(_, node)| {
+                let transform = node.global_transform();
+                node.components.iter().filter_map(move |component| {
+                    let Component::Collider { friction, .. } = component else { return None };
+                    let collider = world_collider(transform, component)?;
+                    matches!(collider.shape, ColliderShape::Box | ColliderShape::Flat).then_some(ParticleCollider {
+                        min: collider.center - collider.half_extents,
+                        max: collider.center + collider.half_extents,
+                        restitution: collider.restitution,
+                        friction: *friction,
+                        rotation: transform.rotation,
+                    })
+                })
+            })
+    }
+
+    fn node_gravity(node: &GeometryNode) -> Option<bool> {
+        match node.declaration(&object_gravity_key())? {
+            AttributeDeclaration::Value(Attribute::Bool(enabled)) => Some(*enabled),
+            _ => None,
+        }
+    }
+
+    fn object_gravity(&self, id: NodeId) -> Option<bool> {
+        Self::node_gravity(self.scene.tree.node(id).ok()?)
+    }
+
+    fn soft_body_settings_for_node(node: &GeometryNode, defaults: &SoftBodySettings) -> SoftBodySettings {
+        let number = |name: &str, max: f32| match node.declaration(&AttributeKey::Custom(name.into())) {
+            Some(AttributeDeclaration::Value(Attribute::Number(value))) if value.is_finite() => {
+                Some((*value as f32).clamp(0.0, max))
+            }
+            _ => None,
+        };
+        let mut settings = defaults.clone();
+        // Existing files without authored overrides retain their original solver settings.
+        settings.gravity = Self::node_gravity(node).unwrap_or(settings.gravity);
+        if let Some(force) = number(SOFT_BODY_SPRING_FORCE, MAX_SOFT_BODY_SPRING_FORCE) {
+            settings.edge_compliance = if force == 0.0 { f32::INFINITY } else { force.max(1.0e-6).recip() };
+        }
+        settings.spring_damping = number(SOFT_BODY_SPRING_DAMPING, MAX_SOFT_BODY_SPRING_DAMPING)
+            .unwrap_or(settings.spring_damping);
+        settings
+    }
+
+    fn set_soft_body_parameter(&mut self, id: NodeId, name: &str, value: f32) {
+        if self.scene.tree.set_attribute(
+            id, AttributeKey::Custom(name.into()), AttributeDeclaration::Value(Attribute::Number(f64::from(value))),
+        ).is_ok() {
+            self.project_dirty = true;
+        }
+    }
+
+    fn set_object_gravity(&mut self, id: NodeId, enabled: bool) {
+        if self.scene.tree.set_attribute(
+            id, object_gravity_key(), AttributeDeclaration::Value(Attribute::Bool(enabled)),
+        ).is_ok() {
+            self.project_dirty = true;
+        }
+        if self.dynamics_soft_body.contains_key(&id) {
+            return;
+        }
+        if enabled {
+            if let Some(shape) = self.quick_gravity_primitive(id)
+                && let Ok(node) = self.scene.tree.node(id)
+                && !node.components.iter().any(|c| matches!(c, Component::Collider { .. }))
+            {
+                let collider = self.best_fit_collider(id, shape);
+                let _ = self.scene.tree.add_component(id, collider);
+            }
+        } else if let Some(state) = self.object_simulation_states.remove(&RigidSimulationSource::QuickGravity(id)) {
+            Self::restore_rigid_pose(&mut self.scene.tree, id, &state);
+            self.invalidate_runtime_transforms(vec![id]);
+        }
+    }
+
+    fn quick_gravity_primitive(&self, id: NodeId) -> Option<ColliderShape> {
+        self.scene.tree.node(id).ok()?.components.iter().find_map(|component| {
+            match component {
+                Component::Model { asset, .. } => match asset.as_str() {
+                    "builtin:sphere" => Some(ColliderShape::Sphere),
+                    "builtin:cube" | "builtin:floor" => Some(ColliderShape::Box),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+    }
+
+    fn graph_controls_motion(&self, id: NodeId) -> bool {
+        self.compositor_nodes.iter().any(|node| match node.settings {
+            NodeSettings::ObjectSimulator { object_index, .. } => self
+                .object_node_id(object_index)
+                .is_some_and(|root| self.node_is_in_subtree(root, id)),
+            NodeSettings::ObjectTransform { object_index } => self.object_node_id(object_index) == Some(id)
+                && (self.compositor_input_source(node.id, 0).is_ok()
+                    || self.compositor_input_source(node.id, 1).is_ok()),
+            _ => false,
+        })
+    }
+
+    fn quick_gravity_active(&self, id: NodeId) -> bool {
+        self.object_gravity(id) == Some(true)
+            && self.quick_gravity_primitive(id).is_some()
+            && self.scene.participates_in_physics(id)
+            && !self.dynamics_soft_body.contains_key(&id)
+            && !self.dynamics_enabled.contains(&id)
+            && !self.graph_controls_motion(id)
     }
 
     fn tick_dynamics(&mut self, ctx: &egui::Context) {
@@ -12602,7 +12999,7 @@ impl EditorApp {
             .filter_map(|(object_index, (id, _))| self.spring_graph_nodes(object_index).map(|_| id))
             .collect::<Vec<_>>();
         for id in graph_objects {
-            if !self.dynamics_enabled.contains(&id) {
+            if !self.dynamics_enabled.contains(&id) && !self.dynamics_soft_body.contains_key(&id) {
                 let _ = self.enable_dynamics_for(id);
             }
         }
@@ -12612,7 +13009,13 @@ impl EditorApp {
             .as_secs_f32()
             .min(0.1);
         self.dynamics_last_tick = now;
-        let has_rigid_simulation = self.compositor_nodes.iter().any(|node| {
+        if !self.dynamics_running && !self.dynamics_single_step {
+            return;
+        }
+        let quick_gravity = self.scene.tree.iter()
+            .filter_map(|(id, _)| self.quick_gravity_active(id).then_some(id))
+            .collect::<Vec<_>>();
+        let has_rigid_simulation = !quick_gravity.is_empty() || self.compositor_nodes.iter().any(|node| {
             let object_index = match node.settings {
                 NodeSettings::ObjectSimulator { object_index, .. }
                 | NodeSettings::Engine { object_index, .. } => object_index,
@@ -12631,11 +13034,16 @@ impl EditorApp {
                     )
                 })
         });
-        if (!self.dynamics_running && !self.dynamics_single_step)
-            || (self.dynamics_enabled.is_empty()
-                && self.dynamics_soft_body.is_empty()
-                && !has_rigid_simulation)
+        if self.dynamics_enabled.is_empty()
+            && self.dynamics_soft_body.is_empty()
+            && !has_rigid_simulation
         {
+            self.set_dynamics_running(false);
+            self.logs.push(LogEntry {
+                level: "SIM",
+                color: Color32::LIGHT_RED,
+                message: "Simulation has no active bodies. Enable a soft body in Inspector → Dynamics Fields after tetrahedralizing, or add an Object Simulator.".into(),
+            });
             return;
         }
         let dt = 1.0 / 60.0;
@@ -12643,13 +13051,24 @@ impl EditorApp {
             self.dynamics_accumulator = dt;
         } else {
             self.dynamics_accumulator += elapsed;
+            if !self.dynamics_soft_body.is_empty() {
+                // Large tetrahedral solves run on the editor thread. Limit
+                // catch-up so an overdue solve still yields to the viewport.
+                self.dynamics_accumulator = self.dynamics_accumulator.min(2.0 * dt);
+            }
         }
         let mut stepped = false;
+        let mut gpu_stepped = false;
+        let mut gpu_waiting = false;
         while self.dynamics_accumulator >= dt {
+            if self.gpu_soft_bodies.values().any(|body| body.queue_full()) {
+                gpu_waiting = true;
+                break;
+            }
             self.dynamics_accumulator -= dt;
             self.dynamics_time += dt;
             self.step_engine_joints(dt);
-            self.step_object_simulators(dt);
+            self.step_object_simulators(dt, &quick_gravity);
             for id in self.dynamics_enabled.clone() {
                 let node_dynamics = self.node_particle_dynamics(id);
                 if let (Some(field), Some(cloth)) = (
@@ -12701,33 +13120,82 @@ impl EditorApp {
             };
             let strength = self.soft_body_force_strength.max(0.0);
             let masks = &self.painted_masks;
+            let colliders = if self.dynamics_soft_body.is_empty() {
+                Vec::new()
+            } else {
+                self.soft_body_scene_colliders().collect::<Vec<_>>()
+            };
             for (&id, soft_body) in &mut self.dynamics_soft_body {
-                soft_body.settings = self.soft_body_settings.clone();
-                let forces = soft_body
-                    .force_uvs()
-                    .iter()
-                    .map(|&uv| {
-                        direction
-                            * strength
-                            * masks
-                                .get(&id)
-                                .map(|mask| sample_painted_mask(mask, uv))
-                                .unwrap_or(0.0)
-                    })
-                    .collect::<Vec<_>>();
-                soft_body.step(dt, &forces);
+                let Ok(node) = self.scene.tree.node(id) else { continue };
+                soft_body.settings = Self::soft_body_settings_for_node(node, &self.soft_body_settings);
+                if self.gpu_soft_body_enabled
+                    && self.render_device == RenderDevice::Vulkan
+                    && self.wgpu_render_state.is_some()
+                    && !self.gpu_soft_body_failures.contains(&id)
+                {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = self.gpu_soft_bodies.entry(id) {
+                        match vulkan_soft_body::GpuSoftBody::new(
+                            soft_body, safe_vram_budget_bytes(self.max_vram_gb)
+                        ) {
+                            Ok(body) => {
+                                soft_body.reset();
+                                slot.insert(Arc::new(body));
+                                self.scene_revision = self.scene_revision.wrapping_add(1);
+                            }
+                            Err(error) => {
+                                self.gpu_soft_body_failures.insert(id);
+                                self.logs.push(LogEntry {
+                                    level: "SOFT BODY",
+                                    color: Color32::LIGHT_RED,
+                                    message: format!("GPU soft body unavailable; using CPU: {error}"),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(body) = self.gpu_soft_bodies.get(&id) {
+                        let mask = masks.get(&id);
+                        body.update_weights(mask.map(|mask| mask.revision), || {
+                            soft_body.force_uvs().iter().map(|&uv| {
+                                mask.map_or(0.0, |mask| sample_painted_mask(mask, uv))
+                            }).collect()
+                        });
+                        match body.step(dt, &soft_body.settings, node.global_transform(), direction * strength, &colliders) {
+                            Ok(()) => { gpu_stepped = true; continue; }
+                            Err(error) => {
+                                self.gpu_soft_bodies.remove(&id);
+                                self.gpu_soft_body_failures.insert(id);
+                                self.logs.push(LogEntry {
+                                    level: "SOFT BODY",
+                                    color: Color32::LIGHT_RED,
+                                    message: format!("GPU soft body stopped; using CPU from rest: {error}"),
+                                });
+                            }
+                        }
+                    }
+                }
+                let forces = masks.get(&id).filter(|_| strength > 0.0 && direction != CoreVec3::ZERO)
+                    .map(|mask| soft_body.force_uvs().iter()
+                        .map(|&uv| direction * (strength * sample_painted_mask(mask, uv)))
+                        .collect::<Vec<_>>());
+                soft_body.step(dt, forces.as_deref().unwrap_or(&[]), node.global_transform(), &colliders);
                 stepped = true;
             }
         }
-        self.dynamics_single_step = false;
+        if !gpu_waiting {
+            self.dynamics_single_step = false;
+        }
         if stepped {
             self.scene_revision = self.scene_revision.wrapping_add(1);
+            ctx.request_repaint();
+        }
+        if gpu_stepped {
+            self.gpu_dynamics_revision = self.gpu_dynamics_revision.wrapping_add(1);
             ctx.request_repaint();
         }
         ctx.request_repaint_after(Duration::from_millis(8));
     }
 
-    fn step_object_simulators(&mut self, dt: f32) {
+    fn step_object_simulators(&mut self, dt: f32, quick_gravity: &[NodeId]) {
         let mut simulators = self
             .compositor_nodes
             .iter()
@@ -12742,8 +13210,8 @@ impl EditorApp {
                     angular_damping,
                     ..
                 } => Some((
-                    node.id,
-                    object_index,
+                    RigidSimulationSource::Graph(node.id),
+                    self.object_node_id(object_index)?,
                     mass,
                     gravity,
                     linear_velocity,
@@ -12757,20 +13225,18 @@ impl EditorApp {
         // A camera is a viewpoint, not a rigid body. Keep this runtime guard so
         // legacy projects cannot give one mass, gravity, or collision response
         // through an Object Simulator node.
-        simulators.retain(|(_, object_index, ..)| {
-            self.object_node_id(*object_index)
-                .is_some_and(|id| self.scene.participates_in_physics(id))
-        });
+        simulators.retain(|(_, id, ..)| self.scene.participates_in_physics(*id));
         let simulator_roots = simulators
             .iter()
-            .filter_map(|simulator| {
-                self.object_node_id(simulator.1)
-                    .map(|root| (root, simulator.0))
-            })
+            .map(|simulator| (simulator.1, simulator.0))
             .collect::<HashMap<_, _>>();
+        simulators.extend(quick_gravity.iter().copied().map(|id| (
+            RigidSimulationSource::QuickGravity(id), id, 1.0, true,
+            [0.0; 3], [0.0; 3], 0.0, 0.0,
+        )));
         let state_snapshot = self.object_simulation_states.clone();
-        let mut coupling_forces = HashMap::<usize, CoreVec3>::new();
-        let mut coupling_torques = HashMap::<usize, CoreVec3>::new();
+        let mut coupling_forces = HashMap::<RigidSimulationSource, CoreVec3>::new();
+        let mut coupling_torques = HashMap::<RigidSimulationSource, CoreVec3>::new();
         for (&child_root, &child_simulator) in &simulator_roots {
             let Some(child_state) = state_snapshot.get(&child_simulator) else {
                 continue;
@@ -12859,9 +13325,10 @@ impl EditorApp {
                 .or_insert(CoreVec3::ZERO);
             *parent_torque = *parent_torque - torque;
         }
+        let mut changed_ids = Vec::new();
         for (
-            node_id,
-            object_index,
+            source,
+            root_id,
             fallback_mass,
             gravity,
             initial_linear,
@@ -12870,25 +13337,21 @@ impl EditorApp {
             angular_damping,
         ) in simulators
         {
-            let Some(root_id) = self.object_node_id(object_index) else {
-                continue;
+            let graph_node = match source {
+                RigidSimulationSource::Graph(id) => Some(id),
+                RigidSimulationSource::QuickGravity(_) => None,
             };
-            let authored = self
-                .scene
-                .tree
-                .node(root_id)
-                .ok()
-                .map(|node| node.local_transform())
-                .unwrap_or(Transform::IDENTITY);
-            let initial_position = self
-                .compositor_input_source(node_id, 0)
-                .ok()
+            let quick = graph_node.is_none();
+            let Ok(root) = self.scene.tree.node(root_id) else { continue };
+            let authored_local = root.local_transform();
+            let authored = if quick { root.global_transform() } else { authored_local };
+            let initial_position = graph_node
+                .and_then(|id| self.compositor_input_source(id, 0).ok())
                 .and_then(|(source, _)| self.transform_vector_value(source))
                 .map(|(value, _)| CoreVec3::new(value[0], value[1], value[2]))
                 .unwrap_or(authored.translation);
-            let initial_rotation = self
-                .compositor_input_source(node_id, 1)
-                .ok()
+            let initial_rotation = graph_node
+                .and_then(|id| self.compositor_input_source(id, 1).ok())
                 .and_then(|(source, _)| self.transform_vector_value(source))
                 .map(|(value, _)| CoreVec3::new(value[0], value[1], value[2]))
                 .unwrap_or_else(|| {
@@ -13014,10 +13477,11 @@ impl EditorApp {
                     * (std::f32::consts::PI / 180.0);
             let state =
                 self.object_simulation_states
-                    .entry(node_id)
+                    .entry(source)
                     .or_insert(ObjectSimulationState {
                         initial_position,
                         initial_rotation_degrees: initial_rotation,
+                        quick_gravity_rest: quick.then_some(authored_local),
                         position: initial_position,
                         rotation_degrees: initial_rotation,
                         orientation: Quat::from_euler_xyz(
@@ -13036,10 +13500,10 @@ impl EditorApp {
                         angular_momentum: inertia.component_mul(initial_angular_radians),
                     });
             state.linear_velocity = state.linear_velocity + external_force * (dt / body_mass);
-            if let Some(force) = coupling_forces.get(&node_id) {
+            if let Some(force) = coupling_forces.get(&source) {
                 state.linear_velocity = state.linear_velocity + *force * (dt / body_mass);
             }
-            if let Some(torque) = coupling_torques.get(&node_id) {
+            if let Some(torque) = coupling_torques.get(&source) {
                 state.angular_momentum = state.angular_momentum + *torque * dt;
             }
             state.angular_velocity = inverse_inertia_mul(inertia, state.angular_momentum)
@@ -13213,7 +13677,15 @@ impl EditorApp {
                 state.angular_momentum * (-angular_damping.clamp(0.0, 1.0) * dt).exp();
             state.angular_velocity = inverse_inertia_mul(inertia, state.angular_momentum)
                 * (180.0 / std::f32::consts::PI);
+            if quick && self.scene.tree.set_global_transform(root_id, Transform {
+                translation: state.position,
+                rotation: state.orientation,
+                scale: authored.scale,
+            }).is_ok() {
+                changed_ids.push(root_id);
+            }
         }
+        self.invalidate_runtime_transforms(changed_ids);
     }
 
     fn node_is_in_subtree(&self, root: NodeId, mut candidate: NodeId) -> bool {
@@ -13869,10 +14341,66 @@ impl EditorApp {
         }
     }
 
+    fn set_dynamics_running(&mut self, running: bool) {
+        self.dynamics_running = running;
+        self.dynamics_single_step = false;
+        self.dynamics_accumulator = 0.0;
+        self.dynamics_last_tick = Instant::now();
+    }
+
+    fn observe_ui_control(
+        &mut self,
+        _name: &'static str,
+        _label: &'static str,
+        response: &egui::Response,
+    ) -> bool {
+        #[cfg(unix)]
+        self.mcp_ui.observe(_name, _label, response, self.dynamics_time);
+        response.clicked()
+    }
+
+    fn replay_dynamics(&mut self) {
+        self.reset_dynamics();
+        self.set_dynamics_running(true);
+    }
+
+    fn reset_soft_body_backend(&mut self) {
+        self.gpu_soft_bodies.clear();
+        self.gpu_soft_body_failures.clear();
+        for body in self.dynamics_soft_body.values_mut() {
+            body.reset();
+        }
+        self.gpu_dynamics_revision = self.gpu_dynamics_revision.wrapping_add(1);
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.viewport_requested_key = None;
+    }
+
+    fn restore_rigid_pose(tree: &mut GeometryTree, id: NodeId, state: &ObjectSimulationState) {
+        let Ok(node) = tree.node(id) else { return };
+        let mut transform = node.local_transform();
+        if let Some(rest) = state.quick_gravity_rest {
+            transform.translation = rest.translation;
+            transform.rotation = rest.rotation;
+        } else {
+            transform.translation = state.initial_position;
+            transform.rotation = Quat::from_euler_xyz(
+                state.initial_rotation_degrees * (std::f32::consts::PI / 180.0),
+            );
+        }
+        let _ = tree.set_local_transform(id, transform);
+    }
+
     fn reset_dynamics(&mut self) {
         self.dynamics_time = 0.0;
         self.dynamics_accumulator = 0.0;
-        for (&simulator_id, state) in &self.object_simulation_states {
+        for (&source, state) in &self.object_simulation_states {
+            let simulator_id = match source {
+                RigidSimulationSource::Graph(id) => id,
+                RigidSimulationSource::QuickGravity(id) => {
+                    Self::restore_rigid_pose(&mut self.scene.tree, id, state);
+                    continue;
+                }
+            };
             let object_index = self
                 .compositor_nodes
                 .iter()
@@ -13884,17 +14412,8 @@ impl EditorApp {
                     }
                     _ => None,
                 });
-            if let Some(id) = object_index.and_then(|index| self.object_node_id(index))
-                && let Ok(node) = self.scene.tree.node(id)
-            {
-                let mut transform = node.local_transform();
-                transform.translation = state.initial_position;
-                transform.rotation = Quat::from_euler_xyz(CoreVec3::new(
-                    state.initial_rotation_degrees.x.to_radians(),
-                    state.initial_rotation_degrees.y.to_radians(),
-                    state.initial_rotation_degrees.z.to_radians(),
-                ));
-                let _ = self.scene.tree.set_local_transform(id, transform);
+            if let Some(id) = object_index.and_then(|index| self.object_node_id(index)) {
+                Self::restore_rigid_pose(&mut self.scene.tree, id, state);
             }
         }
         self.object_simulation_states.clear();
@@ -13912,6 +14431,10 @@ impl EditorApp {
         for soft_body in self.dynamics_soft_body.values_mut() {
             soft_body.reset();
         }
+        for body in self.gpu_soft_bodies.values() {
+            body.reset();
+        }
+        self.gpu_dynamics_revision = self.gpu_dynamics_revision.wrapping_add(1);
         self.scene_revision = self.scene_revision.wrapping_add(1);
     }
 
@@ -15376,6 +15899,7 @@ impl EditorApp {
                         grid_spacing: self.grid_spacing,
                         projection: render_camera.6,
                         scene_revision: self.scene_revision,
+                        gpu_dynamics_revision: self.gpu_dynamics_revision,
                         transform_revision: self.transform_revision,
                         texture_revision: self.texture_revision,
                         global_light_enabled: self.global_light_enabled,
@@ -15552,6 +16076,7 @@ impl EditorApp {
                             key,
                             viewport_size: render_rect.size(),
                             triangles: Arc::clone(&preview),
+                            gpu_soft_bodies: self.gpu_soft_bodies.clone(),
                             transform_updates: Arc::new(std::mem::take(
                                 &mut self.pending_transform_updates,
                             )),
@@ -15577,6 +16102,8 @@ impl EditorApp {
                     self.viewport_native_texture
                         .or_else(|| self.viewport_color.as_ref().map(TextureHandle::id))
                 };
+                #[cfg(unix)]
+                self.mcp_ui.set_viewport_rect(render_rect);
                 let overlay_started = Instant::now();
                 if let Some(presented) = &self.presented_view {
                     painter.rect_filled(response.rect, 0.0, Color32::BLACK);
@@ -15603,6 +16130,7 @@ impl EditorApp {
                         &painter,
                         render_rect,
                         self.show_grid && scene_camera.is_none(),
+                        self.show_axis_arrows,
                         presented.tool,
                         display_camera,
                         &presented.triangles,
@@ -15966,6 +16494,15 @@ impl Drop for EditorApp {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(unix)]
+        self.mcp_ui.poll_capture(ctx);
+        #[cfg(unix)]
+        if let Some(mut bridge) = self.mcp_bridge.take() {
+            bridge.poll(self, ctx);
+            self.mcp_bridge = Some(bridge);
+        }
+        #[cfg(unix)]
+        self.mcp_ui.clear_visible();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(if self.preview_mode {
             format!("{} — Game Preview", self.project_display_name())
         } else {
@@ -16030,6 +16567,11 @@ impl eframe::App for EditorApp {
         self.loading_overlay(ctx);
         self.status_bar(ctx);
         self.project_error_popup(ctx);
+        #[cfg(unix)]
+        {
+            self.mcp_ui.finish_press(self.dynamics_running, self.dynamics_time);
+            self.mcp_ui.capture_after_draw(ctx, self.viewport_depth_key.map(|key| key.scene_revision));
+        }
     }
 }
 
@@ -18703,6 +19245,7 @@ fn draw_viewport(
     painter: &egui::Painter,
     rect: Rect,
     grid: bool,
+    show_axis_arrows: bool,
     tool: Tool,
     camera: (f32, f32, f32, f32, CoreVec3, f32, ProjectionMode),
     triangles: &[PreviewTriangle],
@@ -18893,7 +19436,7 @@ fn draw_viewport(
             }
         }
 
-        if editor_overlays {
+        if editor_overlays && (tool == Tool::Rotate || show_axis_arrows) {
             let pivot = project(
                 [0.0, 0.0, 0.7],
                 center,
@@ -20872,14 +21415,7 @@ fn collider_friction_coefficient(
                 friction.x.max(0.0) * rolling_weight + non_rolling * (1.0 - rolling_weight)
             }
         }
-        ColliderShape::Box | ColliderShape::Flat => {
-            let local = rotation.inverse().rotate(direction);
-            let weights = CoreVec3::new(local.x.abs(), local.y.abs(), local.z.abs());
-            (weights.x * friction.x.max(0.0)
-                + weights.y * friction.y.max(0.0)
-                + weights.z * friction.z.max(0.0))
-                / (weights.x + weights.y + weights.z).max(1.0e-6)
-        }
+        ColliderShape::Box | ColliderShape::Flat => directional_surface_friction(rotation, friction, direction),
     }
 }
 
@@ -21378,6 +21914,276 @@ mod tests {
     }
 
     #[test]
+    fn quick_gravity_drops_a_primitive_without_a_graph_and_preserves_its_saved_pose() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_builtin_primitive(BuiltinPrimitive::Floor);
+        let floor = app.scene.selected.unwrap();
+        let collider = app.best_fit_collider(floor, ColliderShape::Box);
+        app.scene.tree.add_component(floor, collider).unwrap();
+        app.add_builtin_primitive(BuiltinPrimitive::Sphere);
+        let ball = app.scene.selected.unwrap();
+        let start = Transform { translation: CoreVec3::Z * 2.0, ..Transform::IDENTITY };
+        app.scene.tree.set_local_transform(ball, start).unwrap();
+        let graph_count = app.compositor_nodes.len();
+        app.set_object_gravity(ball, true);
+        assert!(app.quick_gravity_active(ball));
+        assert!(!app.quick_gravity_active(floor));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for _ in 0..90 {
+                app.dynamics_single_step = true;
+                app.tick_dynamics(ctx);
+            }
+        });
+        let landed = app.scene.tree.node(ball).unwrap().local_transform().translation.z;
+        assert!((0.4..0.7).contains(&landed), "landing height {landed}");
+        assert_eq!(app.compositor_nodes.len(), graph_count);
+        let (bundle, _) = app.project_bundle();
+        let bundle = bundle.unwrap();
+        let saved = bundle.scene.geometry.node(ball).unwrap();
+        assert_eq!(saved.local_transform().translation, start.translation);
+        assert_eq!(EditorApp::node_gravity(saved), Some(true));
+        app.reset_dynamics();
+        assert_eq!(app.scene.tree.node(ball).unwrap().local_transform().translation, start.translation);
+        app.activate_compositor_node(27);
+        assert!(!app.quick_gravity_active(ball), "an authored simulator must take precedence");
+    }
+
+    #[test]
+    fn soft_body_edge_parameters_are_object_local_and_keep_legacy_defaults() {
+        let mut app = EditorApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+        app.add_builtin_primitive(BuiltinPrimitive::Sphere);
+        let first = app.scene.selected.unwrap();
+        app.add_builtin_primitive(BuiltinPrimitive::Sphere);
+        let second = app.scene.selected.unwrap();
+        app.soft_body_settings.gravity = true;
+        app.set_object_gravity(first, false);
+        app.set_soft_body_parameter(first, SOFT_BODY_SPRING_FORCE, 0.0);
+        app.set_soft_body_parameter(first, SOFT_BODY_SPRING_DAMPING, 2.0);
+        let (project, _) = app.project_bundle();
+        let project = project.unwrap();
+        let settings = |id| EditorApp::soft_body_settings_for_node(
+            project.scene.geometry.node(id).unwrap(), &app.soft_body_settings,
+        );
+        assert!(!settings(first).gravity);
+        assert_eq!(settings(first).edge_compliance, f32::INFINITY);
+        assert_eq!(settings(first).spring_damping, 2.0);
+        assert!(settings(second).gravity);
+        assert_eq!(settings(second).edge_compliance, app.soft_body_settings.edge_compliance);
+        assert_eq!(settings(second).spring_damping, 0.0);
+    }
+
+    #[test]
+    fn viewport_axis_arrows_are_opt_in_and_editor_only() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        assert!(!app.show_axis_arrows);
+        app.add_builtin_primitive(BuiltinPrimitive::Sphere);
+        let triangles = app.build_preview_triangles();
+        assert!(!triangles.is_empty());
+        let arrow_labels = |show_arrows, editor_overlays| {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    draw_viewport(
+                        &painter,
+                        rect,
+                        true,
+                        show_arrows,
+                        Tool::Select,
+                        (
+                            0.0,
+                            0.4,
+                            0.0,
+                            1.0,
+                            CoreVec3::ZERO,
+                            1.0,
+                            ProjectionMode::Orthographic,
+                        ),
+                        &triangles,
+                        ViewportMode::Shaded,
+                        None,
+                        Color32::BLACK,
+                        None,
+                        editor_overlays,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                },
+            );
+            output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text)
+                        if matches!(text.galley.text(), "X" | "Y" | "Z"))
+                })
+                .count()
+        };
+        assert_eq!(arrow_labels(false, true), 0);
+        assert_eq!(arrow_labels(true, true), 3);
+        assert_eq!(arrow_labels(true, false), 0);
+    }
+
+    #[test]
+    fn gpu_soft_body_defaults_on_and_opt_out_round_trips() {
+        let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = EditorApp::new(&ctx);
+        assert!(app.gpu_soft_body_enabled);
+
+        app.gpu_soft_body_enabled = false;
+        let (project, _) = app.project_bundle();
+        let mut project = project.unwrap();
+        let mut reopened = EditorApp::new(&ctx);
+        reopened.apply_project_properties(&project);
+        assert!(!reopened.gpu_soft_body_enabled);
+
+        project.project.properties.remove("editor.gpu_soft_body");
+        reopened.apply_project_properties(&project);
+        assert!(reopened.gpu_soft_body_enabled);
+    }
+
+    #[test]
+    fn soft_body_viewport_presents_motion_without_the_rest_pose_overlay() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_builtin_primitive(BuiltinPrimitive::Sphere);
+        let id = app.scene.selected.unwrap();
+        app.voxel_resolution = 8;
+        app.compute_selected_voxels();
+        assert!(app.build_preview_triangles().iter().any(|triangle| {
+            triangle.material_name.as_deref() == Some("__voxel_preview")
+        }));
+
+        app.soft_body_settings.gravity = true;
+        app.soft_body_settings.anchor_bottom = false;
+        app.enable_soft_body_for(id).unwrap();
+        let rest = app.build_preview_triangles();
+        assert_eq!(rest.len(), builtin_sphere(24, 16).triangle_count());
+        assert!(rest.iter().all(|triangle| {
+            triangle.material_name.as_deref() != Some("__voxel_preview")
+        }));
+
+        let previous_revision = app.scene_revision;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.dynamics_single_step = true;
+            app.tick_dynamics(ctx);
+        });
+        assert_ne!(app.scene_revision, previous_revision);
+        app.refresh_preview_cache();
+        let moved = &app.cached_preview;
+        assert_eq!(moved.len(), rest.len());
+        assert!(moved.iter().zip(rest).all(|(moved, rest)| {
+            moved.vertices.iter().zip(rest.vertices).all(|(moved, rest)| {
+                moved.position[2] < rest.position[2] && moved.local_position[2] < rest.local_position[2]
+            })
+        }));
+    }
+
+    #[test]
+    fn scene_soft_body_lands_and_deforms_on_an_existing_box_collider() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_builtin_primitive(BuiltinPrimitive::Floor);
+        let floor = app.scene.selected.unwrap();
+        let collider = app.best_fit_collider(floor, ColliderShape::Box);
+        app.scene.tree.add_component(floor, collider).unwrap();
+        app.add_builtin_primitive(BuiltinPrimitive::Sphere);
+        let sphere = app.scene.selected.unwrap();
+        app.scene.tree.set_local_transform(sphere, Transform {
+            translation: CoreVec3::new(0.0, 0.0, 1.4),
+            scale: CoreVec3::new(0.8, 0.8, 0.8),
+            ..Transform::IDENTITY
+        }).unwrap();
+        app.voxel_resolution = 10;
+        app.compute_selected_voxels();
+        app.soft_body_settings.gravity = true;
+        app.soft_body_settings.anchor_bottom = false;
+        app.soft_body_settings.edge_compliance = 0.0001;
+        app.enable_soft_body_for(sphere).unwrap();
+        let state = &app.dynamics_soft_body[&sphere];
+        assert!(state.collision_point_count() < state.particle_count());
+        assert_eq!(app.soft_body_scene_colliders().count(), 1);
+        let extent = |app: &EditorApp| {
+            app.build_preview_triangles().iter().filter(|triangle| triangle.object_id == sphere)
+                .flat_map(|triangle| triangle.vertices.map(|vertex| vertex.position[2]))
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), z| {
+                    assert!(z.is_finite());
+                    (low.min(z), high.max(z))
+                })
+        };
+        let mut compressed = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for frame in 0..120 {
+                app.dynamics_single_step = true;
+                app.tick_dynamics(ctx);
+                if frame > 20 {
+                    let (bottom, top) = extent(&app);
+                    assert!(bottom > -0.05, "visual surface passed through the floor: {bottom}");
+                    compressed |= bottom < 0.05 && top - bottom < 0.77
+                        && app.dynamics_soft_body[&sphere].contacting_point_count() > 0;
+                }
+            }
+        });
+        let (bottom, top) = extent(&app);
+        assert!(bottom < 0.05 && top < 1.1, "sphere did not settle on the floor");
+        assert!(compressed, "the sphere never visibly compressed");
+        app.replay_dynamics();
+        assert!(app.dynamics_running);
+        assert_eq!(app.dynamics_time, 0.0);
+        let (bottom, _) = extent(&app);
+        assert!((bottom - 1.0).abs() < 1.0e-5, "replay did not restore the starting pose");
+
+        let old_particles = app.dynamics_soft_body[&sphere].particle_count();
+        app.voxel_resolution = 16;
+        app.compute_selected_voxels();
+        assert!(app.dynamics_soft_body[&sphere].particle_count() > old_particles);
+        assert_eq!(
+            app.scene.tree.node(sphere).unwrap().declaration(&soft_body_cage_key()),
+            Some(&AttributeDeclaration::Value(Attribute::Integer(16))),
+        );
+        assert_eq!(app.voxel_display_mode, VoxelDisplayMode::ObjectOnly);
+    }
+
+    #[test]
+    fn mesh_visibility_and_preview_mode_filter_the_shadow_casters() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new(&eframe::CreationContext::_new_kittest(ctx));
+        app.add_builtin_primitive(BuiltinPrimitive::Sphere);
+        let sphere = app.scene.selected.unwrap();
+        app.voxel_resolution = 8;
+        app.compute_selected_voxels();
+        let both = app.build_preview_triangles();
+        assert!(both.iter().any(|triangle| triangle.casts_shadows));
+        assert!(both.iter().any(|triangle| triangle.material_name.as_deref() == Some("__voxel_preview")));
+        assert!(both.iter().filter(|triangle| triangle.material_name.as_deref() == Some("__voxel_preview"))
+            .all(|triangle| !triangle.casts_shadows));
+
+        app.voxel_display_mode = VoxelDisplayMode::TetrahedralOnly;
+        let tetrahedral = app.build_preview_triangles();
+        assert!(!tetrahedral.is_empty());
+        assert!(build_vulkan_batches(&tetrahedral).iter().all(|batch| !batch.casts_shadows));
+
+        app.voxel_display_mode = VoxelDisplayMode::ObjectOnly;
+        let object = app.build_preview_triangles();
+        assert!(object.iter().all(|triangle| triangle.casts_shadows));
+        assert_eq!(object.len(), 720);
+
+        app.scene.tree.set_attribute(sphere, AttributeKey::Visible,
+            AttributeDeclaration::Value(Attribute::Bool(false))).unwrap();
+        for mode in [VoxelDisplayMode::ObjectOnly, VoxelDisplayMode::ObjectAndTetrahedral, VoxelDisplayMode::TetrahedralOnly] {
+            app.voxel_display_mode = mode;
+            assert!(app.build_preview_triangles().is_empty());
+        }
+    }
+
+    #[test]
     fn vram_setting_defaults_and_safety_budget_are_bounded() {
         assert_eq!(sanitize_max_vram_gb(f32::NAN), 8.0);
         assert_eq!(sanitize_max_vram_gb(0.25), 1.0);
@@ -21408,6 +22214,7 @@ mod tests {
         let batch = |object_id, cache_key| vulkan_viewport::GpuBatch {
             cache_key,
             content_revision: 5,
+            shadow_revision: 5,
             object_id,
             object_transform: Transform::IDENTITY,
             local_bounds_min: CoreVec3::ZERO,
@@ -21417,6 +22224,7 @@ mod tests {
             texture: None,
             gpu_texture: None,
             transparent: false,
+            deformation: None,
             vertices: vec![vertex],
         };
         let mut batches = vec![batch(first, 11), batch(second, 12)];
@@ -22223,10 +23031,10 @@ mod tests {
                             });
                         }
                         let cache_key = u64::from(id.slot) | (u64::from(id.generation) << 32);
-                        batches.push(vulkan_viewport::GpuBatch {
+                        let mut batch = vulkan_viewport::GpuBatch {
                             cache_key,
-                            content_revision: transform_content_revision(transform)
-                                ^ cache_key.rotate_left(19),
+                            content_revision: 0,
+                            shadow_revision: 0,
                             object_id: id,
                             object_transform: transform,
                             local_bounds_min: minimum,
@@ -22236,8 +23044,11 @@ mod tests {
                             texture: None,
                             gpu_texture: None,
                             transparent: false,
+                            deformation: None,
                             vertices,
-                        });
+                        };
+                        batch.refresh_content_revisions();
+                        batches.push(batch);
                     }
                     _ => {}
                 }
@@ -22841,7 +23652,6 @@ mod tests {
         let original_batches = build_vulkan_batches(&triangles);
         let mut deformed = triangles.clone();
         deformed[0].vertices[0].local_position[0] += 0.25;
-        deformed[0].object_transform.translation.x += 2.0;
         let deformed_batches = build_vulkan_batches(&deformed);
         assert_eq!(original_batches.len(), deformed_batches.len());
         assert_eq!(
@@ -22852,6 +23662,8 @@ mod tests {
             original_batches[0].vertices[0].position,
             deformed_batches[0].vertices[0].position
         );
+        assert_ne!(original_batches[0].content_revision, deformed_batches[0].content_revision);
+        assert_ne!(original_batches[0].shadow_revision, deformed_batches[0].shadow_revision);
         let camera = (
             0.0,
             0.0,

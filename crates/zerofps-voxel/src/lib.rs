@@ -350,6 +350,19 @@ impl VoxelGrid {
 }
 
 impl TetrahedralMesh {
+    /// Indices of the particles on the outer faces, in vertex order.
+    pub fn boundary_vertices(&self) -> Vec<usize> {
+        let mut boundary = vec![false; self.positions.len()];
+        for index in self.boundary_faces().into_iter().flatten() {
+            boundary[index as usize] = true;
+        }
+        boundary
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, is_boundary)| is_boundary.then_some(index))
+            .collect()
+    }
+
     fn boundary_faces(&self) -> Vec<[u32; 3]> {
         let mut faces = HashMap::<[u32; 3], ([u32; 3], usize)>::new();
         for &[a, b, c, d] in &self.tetrahedra {

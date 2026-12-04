@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use zerofps_assets::MeshAsset;
-use zerofps_core::Vec3;
+use zerofps_core::{Quat, Transform, Vec3};
 use zerofps_voxel::TetrahedralMesh;
 
 #[derive(Clone)]
@@ -266,6 +266,7 @@ pub struct SoftBodySettings {
     pub edge_compliance: f32,
     pub volume_compliance: f32,
     pub damping: f32,
+    pub spring_damping: f32,
     pub iterations: usize,
     pub gravity: bool,
     pub anchor_bottom: bool,
@@ -278,7 +279,8 @@ impl Default for SoftBodySettings {
             edge_compliance: 0.000_02,
             volume_compliance: 0.000_001,
             damping: 0.035,
-            iterations: 3,
+            spring_damping: 0.0,
+            iterations: 8,
             gravity: false,
             anchor_bottom: true,
         }
@@ -289,6 +291,7 @@ impl Default for SoftBodySettings {
 struct VolumeConstraint {
     indices: [usize; 4],
     rest_volume: f32,
+    compliance_scale: f32,
     lambda: f32,
 }
 
@@ -296,19 +299,214 @@ pub struct SoftBodyState {
     particles: Vec<Particle>,
     edges: Vec<DistanceConstraint>,
     volumes: Vec<VolumeConstraint>,
-    surface_bindings: Vec<usize>,
-    surface_offsets: Vec<Vec3>,
+    surface_points: Vec<usize>,
+    surface_bindings: Vec<SurfaceBinding>,
+    rest_surface_positions: Vec<[f32; 3]>,
     surface_triangles: Vec<[usize; 3]>,
     rest_surface_normals: Vec<[f32; 3]>,
     force_uvs: Vec<[f32; 2]>,
     anchor_height: f32,
     applied_mass: f32,
     applied_anchor_bottom: bool,
+    contacting_points: usize,
+    contact_forces: Vec<ParticleContactForce>,
+    contact_scratch: ContactScratch,
+    collision_tests: usize,
     pub snapshot: DeformationSnapshot,
     pub settings: SoftBodySettings,
 }
 
+struct SurfaceBinding {
+    indices: [u32; 4],
+    weights: [f32; 4],
+}
+
+impl SurfaceBinding {
+    fn new(position: [f32; 3], cage: &[[f32; 3]], candidates: &[usize]) -> Self {
+        let mut nearest = [(f32::INFINITY, candidates[0]); 4];
+        for &index in candidates {
+            let distance = squared_distance_array(position, cage[index]);
+            if let Some(slot) = nearest
+                .iter()
+                .position(|&(existing, _)| distance < existing)
+            {
+                nearest[slot..].rotate_right(1);
+                nearest[slot] = (distance, index);
+            }
+        }
+        let indices = nearest.map(|(_, index)| index as u32);
+        let weights = if nearest[0].0 <= f32::EPSILON * f32::EPSILON {
+            [1.0, 0.0, 0.0, 0.0]
+        } else {
+            let weights = nearest.map(|(distance, _)| nearest[0].0 / distance);
+            let sum: f32 = weights.iter().sum();
+            weights.map(|weight| weight / sum)
+        };
+        Self { indices, weights }
+    }
+
+    fn displacement(&self, particles: &[Particle]) -> Vec3 {
+        self.indices
+            .into_iter()
+            .zip(self.weights)
+            .fold(Vec3::ZERO, |delta, (index, weight)| {
+                let particle = &particles[index as usize];
+                delta + (particle.position - particle.rest) * weight
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ParticleCollider {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub restitution: f32,
+    pub friction: Vec3,
+    pub rotation: Quat,
+}
+
+struct LocalCollider {
+    world: ParticleCollider,
+    min: Vec3,
+    max: Vec3,
+}
+
+impl LocalCollider {
+    fn new(world: ParticleCollider, space: &SoftBodySpace) -> Self {
+        let half = (world.max - world.min) * 0.5;
+        let center = space.local_vector(world.min + half - space.transform.translation);
+        let x = space.local_vector(Vec3::X * half.x);
+        let y = space.local_vector(Vec3::Y * half.y);
+        let z = space.local_vector(Vec3::Z * half.z);
+        let extent = Vec3::new(
+            x.x.abs() + y.x.abs() + z.x.abs(),
+            x.y.abs() + y.y.abs() + z.y.abs(),
+            x.z.abs() + y.z.abs() + z.z.abs(),
+        );
+        // The inverse-transformed AABB is conservative, including roundoff
+        // on the faces. The world-space swept test decides actual contact.
+        let padding = (center.length() + extent.length() + 1.0) * (8.0 * f32::EPSILON);
+        let extent = extent + Vec3::ONE * padding;
+        Self {
+            world,
+            min: center - extent,
+            max: center + extent,
+        }
+    }
+
+    fn overlaps_sweep(&self, start: Vec3, target: Vec3) -> bool {
+        let overlaps = |start: f32, target: f32, min, max| {
+            start.min(target) <= max && start.max(target) >= min
+        };
+        overlaps(start.z, target.z, self.min.z, self.max.z)
+            && overlaps(start.x, target.x, self.min.x, self.max.x)
+            && overlaps(start.y, target.y, self.min.y, self.max.y)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NormalContact {
+    normal: Vec3,
+    bounce: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ParticleContacts {
+    normals: [Option<NormalContact>; 3],
+    normal_correction: Vec3,
+    friction_correction: Vec3,
+}
+
+struct ContactScratch {
+    points: Vec<ParticleContacts>,
+    active: Vec<usize>,
+}
+
+impl ContactScratch {
+    fn new(count: usize) -> Self {
+        Self {
+            points: vec![ParticleContacts::default(); count],
+            active: Vec::new(),
+        }
+    }
+}
+
+pub struct ParticleContactForce {
+    pub particle: usize,
+    pub position: Vec3,
+    pub normal_force: Vec3,
+    pub friction_force: Vec3,
+}
+
+struct SoftBodySpace {
+    transform: Transform,
+    inverse_rotation: Quat,
+    inverse_scale: Vec3,
+}
+
+impl SoftBodySpace {
+    fn new(transform: Transform) -> Option<Self> {
+        Some(Self {
+            transform,
+            inverse_rotation: transform.rotation.inverse(),
+            inverse_scale: Vec3::ONE.component_div(transform.scale)?,
+        })
+    }
+
+    fn to_world(&self, local: Vec3) -> Vec3 {
+        self.transform.translation
+            + self
+                .transform
+                .rotation
+                .rotate(self.transform.scale.component_mul(local))
+    }
+
+    fn local_vector(&self, world: Vec3) -> Vec3 {
+        self.inverse_rotation
+            .rotate(world)
+            .component_mul(self.inverse_scale)
+    }
+}
+
 impl SoftBodyState {
+    pub(crate) fn gpu_particles(&self) -> impl Iterator<Item = (Vec3, bool)> + '_ {
+        let mut boundary = self.surface_points.iter().copied().peekable();
+        self.particles
+            .iter()
+            .enumerate()
+            .map(move |(index, particle)| {
+                let on_boundary = boundary.peek() == Some(&index);
+                if on_boundary {
+                    boundary.next();
+                }
+                (particle.rest, on_boundary)
+            })
+    }
+
+    pub(crate) fn gpu_constraints(&self, volume: bool) -> Vec<([u32; 4], f32, f32)> {
+        if volume {
+            self.volumes
+                .iter()
+                .map(|c| {
+                    (
+                        c.indices.map(|i| i as u32),
+                        c.rest_volume,
+                        c.compliance_scale,
+                    )
+                })
+                .collect()
+        } else {
+            self.edges
+                .iter()
+                .map(|c| ([c.a as u32, c.b as u32, 0, 0], c.rest_length, 1.0))
+                .collect()
+        }
+    }
+
+    pub(crate) fn gpu_bindings(&self) -> impl Iterator<Item = ([u32; 4], [f32; 4])> + '_ {
+        self.surface_bindings.iter().map(|b| (b.indices, b.weights))
+    }
+
     pub fn new(
         surface: &MeshAsset,
         tetrahedral: &TetrahedralMesh,
@@ -316,6 +514,13 @@ impl SoftBodyState {
     ) -> Result<Self, String> {
         if tetrahedral.positions.is_empty() || tetrahedral.tetrahedra.is_empty() {
             return Err("Tetrahedralize the selected object before enabling soft body".into());
+        }
+        if surface.vertices.is_empty() {
+            return Err("Soft body needs a render surface".into());
+        }
+        let surface_points = tetrahedral.boundary_vertices();
+        if surface_points.is_empty() {
+            return Err("Soft body cage has no external boundary".into());
         }
         if tetrahedral.positions.len() > 250_000 || tetrahedral.tetrahedra.len() > 600_000 {
             return Err(format!(
@@ -362,9 +567,14 @@ impl SoftBodyState {
                 let pair = (indices[a].min(indices[b]), indices[a].max(indices[b]));
                 edge_pairs.insert(pair);
             }
+            let rest_volume = signed_tetrahedron_volume(indices.map(|index| particles[index].rest));
             volumes.push(VolumeConstraint {
                 indices,
-                rest_volume: signed_tetrahedron_volume(indices.map(|index| particles[index].rest)),
+                rest_volume,
+                // Volume gradients scale with edge length squared. Scale the
+                // XPBD compliance with their square so small tetrahedra do
+                // not effectively lose volume resistance at higher resolutions.
+                compliance_scale: (6.0 * rest_volume.abs()).cbrt().powi(4),
                 lambda: 0.0,
             });
         }
@@ -401,24 +611,8 @@ impl SoftBodyState {
             .vertices
             .iter()
             .map(|vertex| {
-                tetrahedral
-                    .positions
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, left), (_, right)| {
-                        squared_distance_array(vertex.position, **left)
-                            .partial_cmp(&squared_distance_array(vertex.position, **right))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|(index, _)| index)
-                    .unwrap_or(0)
+                SurfaceBinding::new(vertex.position, &tetrahedral.positions, &surface_points)
             })
-            .collect::<Vec<_>>();
-        let surface_offsets = surface
-            .vertices
-            .iter()
-            .zip(&surface_bindings)
-            .map(|(vertex, &particle)| from_array(vertex.position) - particles[particle].rest)
             .collect();
         let surface_triangles = surface
             .primitives
@@ -450,18 +644,24 @@ impl SoftBodyState {
                 .collect(),
             revision: 1,
         };
+        let contact_scratch = ContactScratch::new(surface_points.len());
         Ok(Self {
             particles,
             edges,
             volumes,
+            surface_points,
             surface_bindings,
-            surface_offsets,
             surface_triangles,
+            rest_surface_positions: snapshot.positions.clone(),
             rest_surface_normals: snapshot.normals.clone(),
             force_uvs,
             anchor_height,
             applied_mass: settings.particle_mass,
             applied_anchor_bottom: settings.anchor_bottom,
+            contacting_points: 0,
+            contact_forces: Vec::new(),
+            contact_scratch,
+            collision_tests: 0,
             snapshot,
             settings,
         })
@@ -479,7 +679,30 @@ impl SoftBodyState {
         self.volumes.len()
     }
 
+    pub fn render_vertex_count(&self) -> usize {
+        self.rest_surface_positions.len()
+    }
+
+    pub fn collision_point_count(&self) -> usize {
+        self.surface_points.len()
+    }
+
+    pub fn contacting_point_count(&self) -> usize {
+        self.contacting_points
+    }
+
+    pub fn contact_forces(&self) -> &[ParticleContactForce] {
+        &self.contact_forces
+    }
+
+    pub fn collision_tests(&self) -> usize {
+        self.collision_tests
+    }
+
     pub fn reset(&mut self) {
+        self.contacting_points = 0;
+        self.collision_tests = 0;
+        self.contact_forces.clear();
         for particle in &mut self.particles {
             particle.position = particle.rest;
             particle.previous = particle.rest;
@@ -487,12 +710,22 @@ impl SoftBodyState {
         self.publish();
     }
 
-    pub fn step(&mut self, dt: f32, forces: &[Vec3]) {
+    pub fn step(
+        &mut self,
+        dt: f32,
+        forces: &[Vec3],
+        transform: Transform,
+        colliders: &[ParticleCollider],
+    ) {
         self.sync_particle_properties();
         let dt = finite_or(dt, 1.0 / 60.0).clamp(1.0 / 240.0, 1.0 / 20.0);
         let damping = finite_or(self.settings.damping, 0.0).clamp(0.0, 1.0);
+        let space = SoftBodySpace::new(transform);
         let gravity = if self.settings.gravity {
-            Vec3::new(0.0, 0.0, -9.81)
+            let down = Vec3::new(0.0, 0.0, -9.81);
+            space
+                .as_ref()
+                .map_or(down, |space| space.local_vector(down))
         } else {
             Vec3::ZERO
         };
@@ -514,23 +747,83 @@ impl SoftBodyState {
         for volume in &mut self.volumes {
             volume.lambda = 0.0;
         }
-        for _ in 0..self.settings.iterations.max(1) {
-            solve_distance_constraints(
+        let collision_space = space.as_ref().filter(|_| !colliders.is_empty());
+        let local_colliders = collision_space.map_or_else(Vec::new, |space| {
+            colliders
+                .iter()
+                .map(|&collider| LocalCollider::new(collider, space))
+                .collect()
+        });
+        self.contacting_points = 0;
+        self.collision_tests = 0;
+        self.contact_forces.clear();
+        if let Some(space) = collision_space {
+            self.collision_tests += project_particle_contacts(
                 &mut self.particles,
-                &mut self.edges,
-                self.settings.edge_compliance,
+                &self.surface_points,
+                &mut self.contact_scratch,
+                space,
+                &local_colliders,
                 dt,
             );
+        }
+        for _ in 0..self.settings.iterations.max(1) {
+            if self.settings.edge_compliance != f32::INFINITY {
+                solve_distance_constraints(
+                    &mut self.particles,
+                    &mut self.edges,
+                    self.settings.edge_compliance,
+                    dt,
+                );
+            }
             solve_volume_constraints(
                 &mut self.particles,
                 &mut self.volumes,
                 self.settings.volume_compliance,
                 dt,
             );
-            for particle in &mut self.particles {
-                if particle.inverse_mass <= 0.0 {
-                    particle.position = particle.rest;
+            if self.settings.anchor_bottom {
+                for particle in &mut self.particles {
+                    if particle.inverse_mass <= 0.0 {
+                        particle.position = particle.rest;
+                    }
                 }
+            }
+            if let Some(space) = collision_space {
+                self.collision_tests += project_particle_contacts(
+                    &mut self.particles,
+                    &self.surface_points,
+                    &mut self.contact_scratch,
+                    space,
+                    &local_colliders,
+                    dt,
+                );
+            }
+        }
+        let spring_damping = finite_or(self.settings.spring_damping, 0.0).clamp(0.0, 1000.0);
+        if spring_damping > 0.0 {
+            damp_edge_velocities(&mut self.particles, &self.edges, dt * spring_damping);
+        }
+        if let Some(space) = collision_space {
+            self.contacting_points = self.contact_scratch.active.len();
+            for slot in self.contact_scratch.active.drain(..) {
+                let contacts = std::mem::take(&mut self.contact_scratch.points[slot]);
+                let index = self.surface_points[slot];
+                let particle = &mut self.particles[index];
+                let position = space.to_world(particle.position);
+                let mut outgoing = position - space.to_world(particle.previous);
+                for contact in contacts.normals.into_iter().flatten() {
+                    let normal_delta = outgoing.dot(contact.normal);
+                    outgoing = outgoing + contact.normal * (contact.bounce - normal_delta).max(0.0);
+                }
+                particle.previous = particle.position - space.local_vector(outgoing);
+                let force_scale = 1.0 / (particle.inverse_mass * dt * dt);
+                self.contact_forces.push(ParticleContactForce {
+                    particle: index,
+                    position,
+                    normal_force: contacts.normal_correction * force_scale,
+                    friction_force: contacts.friction_correction * force_scale,
+                });
             }
         }
         self.publish();
@@ -558,12 +851,15 @@ impl SoftBodyState {
     }
 
     fn publish(&mut self) {
-        self.snapshot.positions = self
-            .surface_bindings
-            .iter()
-            .zip(&self.surface_offsets)
-            .map(|(&index, &offset)| to_array(self.particles[index].position + offset))
-            .collect();
+        for ((target, &rest), binding) in self
+            .snapshot
+            .positions
+            .iter_mut()
+            .zip(&self.rest_surface_positions)
+            .zip(&self.surface_bindings)
+        {
+            *target = to_array(from_array(rest) + binding.displacement(&self.particles));
+        }
         self.snapshot.normals.clone_from(&self.rest_surface_normals);
         let mut touched = vec![false; self.snapshot.normals.len()];
         for triangle in &self.surface_triangles {
@@ -592,6 +888,156 @@ impl SoftBodyState {
         }
         self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
     }
+}
+
+fn project_particle_contacts(
+    particles: &mut [Particle],
+    surface_points: &[usize],
+    scratch: &mut ContactScratch,
+    space: &SoftBodySpace,
+    colliders: &[LocalCollider],
+    dt: f32,
+) -> usize {
+    let mut tested = 0;
+    for (slot, &index) in surface_points.iter().enumerate() {
+        let particle = &mut particles[index];
+        if particle.inverse_mass <= 0.0 {
+            continue;
+        }
+        let original_local = particle.position;
+        let mut segment = None;
+        for bounded in colliders {
+            if !bounded.overlaps_sweep(particle.previous, particle.position) {
+                continue;
+            }
+            let (start, original, target) = segment.get_or_insert_with(|| {
+                let start = space.to_world(particle.previous);
+                let target = space.to_world(original_local);
+                (start, target, target)
+            });
+            let collider = &bounded.world;
+            tested += 1;
+            let Some((normal, depth)) = particle_box_contact(*start, *target, collider) else {
+                continue;
+            };
+            let contact = &mut scratch.points[slot];
+            if contact.normals.iter().all(Option::is_none) {
+                scratch.active.push(slot);
+            }
+            const SKIN: f32 = 0.0001;
+            let inward = -(*target - *start).dot(normal);
+            *target = *target + normal * (depth + SKIN);
+            contact.normal_correction = contact.normal_correction + normal * depth;
+
+            // PBD contact friction: a projection of length d is equivalent
+            // to a normal reaction m*d/dt². Clamp tangential correction to
+            // μ*d, and never move farther than the current slip displacement.
+            let displacement = *target - *start;
+            let tangent = displacement - normal * displacement.dot(normal);
+            let slip = tangent.length();
+            if slip > 1.0e-7 && depth > 0.0 {
+                let direction = tangent / slip;
+                let coefficient =
+                    directional_surface_friction(collider.rotation, collider.friction, direction);
+                let correction = direction * -(coefficient * depth).min(slip);
+                *target = *target + correction;
+                contact.friction_correction = contact.friction_correction + correction;
+            }
+            // Suppress restitution for resting contacts and keep the first
+            // impact speed when later XPBD iterations revisit the same face.
+            let axis = if normal.x != 0.0 {
+                0
+            } else if normal.y != 0.0 {
+                1
+            } else {
+                2
+            };
+            if contact.normals[axis].is_none_or(|contact| contact.normal != normal) {
+                contact.normals[axis] = Some(NormalContact {
+                    normal,
+                    bounce: if inward > 0.5 * dt {
+                        inward * collider.restitution
+                    } else {
+                        0.0
+                    },
+                });
+            }
+            particle.position = original_local + space.local_vector(*target - *original);
+        }
+    }
+    tested
+}
+
+pub fn directional_surface_friction(rotation: Quat, friction: Vec3, direction: Vec3) -> f32 {
+    let local = rotation.inverse().rotate(direction);
+    let weights = Vec3::new(local.x.abs(), local.y.abs(), local.z.abs());
+    (weights.x * finite_or(friction.x, 0.0).max(0.0)
+        + weights.y * finite_or(friction.y, 0.0).max(0.0)
+        + weights.z * finite_or(friction.z, 0.0).max(0.0))
+        / (weights.x + weights.y + weights.z).max(1.0e-6)
+}
+
+fn particle_box_contact(
+    start: Vec3,
+    target: Vec3,
+    collider: &ParticleCollider,
+) -> Option<(Vec3, f32)> {
+    let start = to_array(start);
+    let target = to_array(target);
+    let min = to_array(collider.min);
+    let max = to_array(collider.max);
+    let strictly_inside =
+        |point: [f32; 3]| (0..3).all(|axis| point[axis] > min[axis] && point[axis] < max[axis]);
+    let axis_normal = |axis, sign| {
+        let mut normal = [0.0; 3];
+        normal[axis] = sign;
+        from_array(normal)
+    };
+
+    if strictly_inside(start) {
+        if !strictly_inside(target) {
+            return None;
+        }
+        // Existing overlap has no entry face. Push out on the nearest face.
+        return (0..3)
+            .flat_map(|axis| {
+                [
+                    (axis_normal(axis, -1.0), target[axis] - min[axis]),
+                    (axis_normal(axis, 1.0), max[axis] - target[axis]),
+                ]
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+    }
+
+    // Sweep against the slabs so a particle cannot skip through a thin floor
+    // between steps. Keep the entry face even if the endpoint is past the box.
+    let mut entry = f32::NEG_INFINITY;
+    let mut exit: f32 = 1.0;
+    let mut face = None;
+    for axis in 0..3 {
+        let delta = target[axis] - start[axis];
+        if delta.abs() < 1.0e-8 {
+            if start[axis] < min[axis] || start[axis] > max[axis] {
+                return None;
+            }
+            continue;
+        }
+        let (near, far, normal) = if delta > 0.0 {
+            (min[axis], max[axis], -1.0)
+        } else {
+            (max[axis], min[axis], 1.0)
+        };
+        let near_t = (near - start[axis]) / delta;
+        if near_t > entry {
+            entry = near_t;
+            face = Some((axis_normal(axis, normal), (near - target[axis]) * normal));
+        }
+        exit = exit.min((far - start[axis]) / delta);
+        if entry > exit {
+            return None;
+        }
+    }
+    if entry >= 0.0 { face } else { None }
 }
 
 pub struct ClothState {
@@ -980,6 +1426,28 @@ impl ClothState {
     }
 }
 
+fn damp_edge_velocities(particles: &mut [Particle], edges: &[DistanceConstraint], c_dt: f32) {
+    for edge in edges {
+        let a = &particles[edge.a];
+        let b = &particles[edge.b];
+        let mass_sum = a.inverse_mass + b.inverse_mass;
+        let delta = b.position - a.position;
+        let length = delta.length();
+        if mass_sum <= 0.0 || length <= 1.0e-7 {
+            continue;
+        }
+        let direction = delta / length;
+        let relative = ((b.position - b.previous) - (a.position - a.previous)).dot(direction);
+        // Implicit dashpot: attenuate relative velocity along the edge,
+        // with equal and opposite impulses and no damping of coherent motion.
+        let impulse = direction * (relative * c_dt / (1.0 + c_dt * mass_sum));
+        let shift_a = impulse * a.inverse_mass;
+        let shift_b = impulse * b.inverse_mass;
+        particles[edge.a].previous = particles[edge.a].previous - shift_a;
+        particles[edge.b].previous = particles[edge.b].previous + shift_b;
+    }
+}
+
 fn solve_distance_constraints(
     particles: &mut [Particle],
     constraints: &mut [DistanceConstraint],
@@ -1018,6 +1486,7 @@ fn solve_volume_constraints(
 ) {
     let alpha = finite_or(compliance, 0.0).max(0.0) / (dt * dt);
     for constraint in constraints {
+        let alpha = alpha * constraint.compliance_scale;
         let [a, b, c, d] = constraint.indices;
         let positions = [
             particles[a].position,
@@ -1104,6 +1573,25 @@ mod tests {
     use super::*;
     use zerofps_assets::{Primitive, Vertex, VertexScalarField};
 
+    #[test]
+    fn soft_body_edge_damping_preserves_common_motion_and_damps_only_along_the_edge() {
+        let edge = DistanceConstraint { a: 0, b: 1, rest_length: 1.0, kind: ConstraintKind::Stretch, lambda: 0.0 };
+        let particles = |va, vb| [Vec3::ZERO, Vec3::X].into_iter().zip([va, vb]).map(|(position, velocity)| Particle {
+            position, previous: position - velocity, rest: position, inverse_mass: 1.0,
+        }).collect::<Vec<_>>();
+        let velocity = |p: &Particle| p.position - p.previous;
+        let mut common = particles(Vec3::ONE, Vec3::ONE);
+        damp_edge_velocities(&mut common, std::slice::from_ref(&edge), 1.0);
+        assert_eq!(common.iter().map(velocity).collect::<Vec<_>>(), vec![Vec3::ONE; 2]);
+        let mut stretch = particles(Vec3::Y, Vec3::X);
+        damp_edge_velocities(&mut stretch, &[edge], 1.0);
+        let va = velocity(&stretch[0]);
+        let vb = velocity(&stretch[1]);
+        assert!(((vb - va).x - 1.0 / 3.0).abs() < 1.0e-6);
+        assert!((va + vb - (Vec3::X + Vec3::Y)).length() < 1.0e-6);
+        assert_eq!((va.y, vb.y), (1.0, 0.0));
+    }
+
     fn grid() -> MeshAsset {
         MeshAsset {
             vertices: vec![
@@ -1184,7 +1672,7 @@ mod tests {
         let mut forces = vec![Vec3::ZERO; tetrahedral.positions.len()];
         forces[3] = Vec3::new(20.0, 0.0, 0.0);
         for _ in 0..10 {
-            soft_body.step(1.0 / 60.0, &forces);
+            soft_body.step(1.0 / 60.0, &forces, Transform::IDENTITY, &[]);
         }
         let deformed_volume = signed_tetrahedron_volume(
             soft_body.volumes[0]
@@ -1207,6 +1695,147 @@ mod tests {
     }
 
     #[test]
+    fn particle_collision_sweeps_through_a_thin_box_only_within_its_footprint() {
+        let floor = ParticleCollider {
+            min: Vec3::new(-1.0, -1.0, -0.005),
+            max: Vec3::new(1.0, 1.0, 0.005),
+            restitution: 0.0,
+            friction: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        };
+        let start = Vec3::new(0.0, 0.0, 0.5);
+        let end = Vec3::new(0.0, 0.0, -0.5);
+        let (normal, depth) = particle_box_contact(start, end, &floor).unwrap();
+        assert_eq!(normal, Vec3::Z);
+        assert!(((end + normal * depth).z - floor.max.z).abs() < 1.0e-6);
+        assert!(particle_box_contact(start + Vec3::X * 2.0, end + Vec3::X * 2.0, &floor).is_none());
+        assert!(particle_box_contact(Vec3::new(0.0, 0.0, 0.005), start, &floor).is_none());
+    }
+
+    #[test]
+    fn soft_body_particle_friction_obeys_surface_axes_and_contact_load() {
+        let floor = ParticleCollider {
+            min: Vec3::new(-1.0, -1.0, -0.5),
+            max: Vec3::new(1.0, 1.0, 0.0),
+            restitution: 0.0,
+            friction: Vec3::new(0.5, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+        };
+        let space = SoftBodySpace::new(Transform::IDENTITY).unwrap();
+        let project = |offset: Vec3, collider: ParticleCollider| {
+            let start = Vec3::new(0.0, 0.0, 0.02);
+            let mut particles = [Particle {
+                previous: start,
+                rest: start,
+                position: start + offset,
+                inverse_mass: 2.0,
+            }];
+            let mut scratch = ContactScratch::new(1);
+            let colliders = [LocalCollider::new(collider, &space)];
+            project_particle_contacts(
+                &mut particles,
+                &[0],
+                &mut scratch,
+                &space,
+                &colliders,
+                1.0 / 60.0,
+            );
+            (particles[0].position, scratch.points[0])
+        };
+        let (position, contact) = project(Vec3::new(0.04, 0.0, -0.04), floor);
+        assert!((position.x - 0.03).abs() < 1.0e-6);
+        assert!((contact.friction_correction.x + 0.01).abs() < 1.0e-6);
+        assert!((contact.normal_correction.z - 0.02).abs() < 1.0e-6);
+
+        let (position, contact) = project(Vec3::new(0.005, 0.0, -0.04), floor);
+        assert!(position.x.abs() < 1.0e-6);
+        assert!((contact.friction_correction.x + 0.005).abs() < 1.0e-6);
+        let (position, contact) = project(Vec3::new(0.0, 0.04, -0.04), floor);
+        assert_eq!(contact.friction_correction, Vec3::ZERO);
+        assert!((position.y - 0.04).abs() < 1.0e-6);
+
+        let (_, contact) = project(Vec3::new(0.04, 0.0, -0.01), floor);
+        assert_eq!(contact.friction_correction, Vec3::ZERO);
+        assert_eq!(contact.normal_correction, Vec3::ZERO);
+    }
+
+    #[test]
+    fn soft_body_broad_phase_skips_distant_sweeps_and_keeps_rotated_impacts() {
+        let floor = ParticleCollider {
+            min: Vec3::new(-2.0, -2.0, -0.005),
+            max: Vec3::new(2.0, 2.0, 0.005),
+            restitution: 0.0,
+            friction: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        };
+        let transform = Transform {
+            translation: Vec3::new(0.0, 0.0, 2.0),
+            rotation: Quat::from_euler_xyz(Vec3::new(0.4, 0.2, 0.1)),
+            scale: Vec3::new(0.7, 1.3, -0.9),
+        };
+        let space = SoftBodySpace::new(transform).unwrap();
+        let local = |world| space.local_vector(world - transform.translation);
+        let colliders = [LocalCollider::new(floor, &space)];
+        let start = local(Vec3::new(0.0, 0.0, 0.5));
+        let far = local(Vec3::new(0.0, 0.0, 10.0));
+        let mut particles = [Particle {
+            rest: start,
+            previous: far,
+            position: far,
+            inverse_mass: 1.0,
+        }];
+        let mut scratch = ContactScratch::new(1);
+        let tests = project_particle_contacts(
+            &mut particles,
+            &[0],
+            &mut scratch,
+            &space,
+            &colliders,
+            1.0 / 60.0,
+        );
+        assert_eq!(tests, 0);
+        assert!(scratch.active.is_empty());
+
+        particles[0].previous = start;
+        particles[0].position = local(Vec3::new(0.0, 0.0, -0.5));
+        let tests = project_particle_contacts(
+            &mut particles,
+            &[0],
+            &mut scratch,
+            &space,
+            &colliders,
+            1.0 / 60.0,
+        );
+        assert_eq!(tests, 1);
+        assert_eq!(scratch.active, vec![0]);
+        assert!((space.to_world(particles[0].position).z - 0.0051).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn soft_body_surface_weights_blend_four_cage_displacements() {
+        let (_, tetrahedral) = single_tetrahedron();
+        let cage = &tetrahedral.positions;
+        let points = tetrahedral.boundary_vertices();
+        let particles = cage
+            .iter()
+            .enumerate()
+            .map(|(index, &rest)| {
+                let rest = from_array(rest);
+                Particle {
+                    rest,
+                    previous: rest,
+                    position: rest + Vec3::Z * index as f32,
+                    inverse_mass: 1.0,
+                }
+            })
+            .collect::<Vec<_>>();
+        let binding = SurfaceBinding::new([0.5, 0.5, 0.5], cage, &points);
+        assert!((binding.displacement(&particles).z - 1.5).abs() < 1.0e-6);
+        let exact = SurfaceBinding::new(cage[3], cage, &points);
+        assert_eq!(exact.displacement(&particles), Vec3::Z * 3.0);
+    }
+
+    #[test]
     fn tetrahedral_soft_body_anchor_can_be_changed_live() {
         let (mesh, tetrahedral) = single_tetrahedron();
         let mut soft_body = SoftBodyState::new(
@@ -1220,7 +1849,7 @@ mod tests {
         )
         .unwrap();
         let forces = vec![Vec3::new(0.0, 0.0, 20.0); tetrahedral.positions.len()];
-        soft_body.step(1.0 / 60.0, &forces);
+        soft_body.step(1.0 / 60.0, &forces, Transform::IDENTITY, &[]);
         for index in 0..3 {
             assert_eq!(
                 soft_body.particles[index].position,
@@ -1228,7 +1857,7 @@ mod tests {
             );
         }
         soft_body.settings.anchor_bottom = false;
-        soft_body.step(1.0 / 60.0, &forces);
+        soft_body.step(1.0 / 60.0, &forces, Transform::IDENTITY, &[]);
         assert!(soft_body.particles[0].inverse_mass > 0.0);
         assert_ne!(soft_body.particles[0].position, soft_body.particles[0].rest);
     }

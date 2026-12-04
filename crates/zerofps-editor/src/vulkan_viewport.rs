@@ -30,6 +30,7 @@ pub struct GpuVertex {
 pub struct GpuBatch {
     pub cache_key: u64,
     pub content_revision: u64,
+    pub shadow_revision: u64,
     pub object_id: zerofps_core::NodeId,
     pub object_transform: Transform,
     pub local_bounds_min: Vec3,
@@ -39,7 +40,29 @@ pub struct GpuBatch {
     pub texture: Option<Arc<TextureAsset>>,
     pub gpu_texture: Option<Arc<GpuImage>>,
     pub transparent: bool,
+    pub deformation: Option<Arc<crate::vulkan_soft_body::GpuSoftBody>>,
     pub vertices: Vec<GpuVertex>,
+}
+
+impl GpuBatch {
+    pub fn refresh_content_revisions(&mut self) {
+        use std::hash::{DefaultHasher, Hasher};
+
+        // The allocation identity stays stable, while the upload revision
+        // tracks the actual bytes, including local deformation and normals.
+        let mut content = DefaultHasher::new();
+        content.write(bytemuck::cast_slice(&self.vertices));
+        self.content_revision = content.finish();
+
+        // The shadow shaders read only local positions and the transform.
+        // Material changes can update the viewport without uploading casters.
+        let mut shadow = DefaultHasher::new();
+        shadow.write_u64(crate::transform_content_revision(self.object_transform));
+        for vertex in &self.vertices {
+            shadow.write(bytemuck::bytes_of(&vertex.position));
+        }
+        self.shadow_revision = shadow.finish();
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -149,7 +172,6 @@ pub struct VulkanViewport {
     camera_group_cache: Option<(usize, usize, Arc<wgpu::BindGroup>)>,
     vertex_cache: HashMap<u64, (usize, u64, Arc<wgpu::Buffer>)>,
     shadow_vertex_buffer: Option<(Vec<(u64, u64, usize, usize)>, Arc<wgpu::Buffer>, u32)>,
-    shadow_draw_indirect: wgpu::Buffer,
     timestamp_profiler: Option<GpuTimestampProfiler>,
     timestamp_poll_frame: u64,
     pending_shadow_commands: Vec<wgpu::CommandBuffer>,
@@ -557,11 +579,6 @@ impl VulkanViewport {
                 })
             })
             .collect::<Vec<_>>();
-        let shadow_draw_indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("resident shadow indirect draw"),
-            contents: bytemuck::cast_slice(&[0_u32, 1, 0, 0]),
-            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-        });
         let timestamp_profiler = GpuTimestampProfiler::new(&device, &queue);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -616,7 +633,6 @@ impl VulkanViewport {
             camera_group_cache: None,
             vertex_cache: HashMap::new(),
             shadow_vertex_buffer: None,
-            shadow_draw_indirect,
             timestamp_profiler,
             timestamp_poll_frame: 0,
             pending_shadow_commands: Vec::with_capacity(2),
@@ -686,9 +702,25 @@ impl VulkanViewport {
             self.last_viewport_target_allocation_time += elapsed;
         }
         let shadow_started = Instant::now();
+        let resident: HashMap<_, _> = batches
+            .iter()
+            .filter_map(|batch| {
+                let body = batch.deformation.as_ref()?;
+                Some(
+                    body.skin(
+                        batch.cache_key,
+                        batch.content_revision,
+                        &batch.vertices,
+                        max_vram_bytes,
+                    )
+                    .map(|buffer| (batch.cache_key, buffer)),
+                )
+            })
+            .collect::<Result<_, _>>()?;
         let (gpu_directional, gpu_points) = if let Some(revision) = gpu_shadow_revision {
             self.render_gpu_shadow_maps(
                 batches,
+                &resident,
                 point_lights,
                 global_light_enabled
                     .then_some(global_shadow_resolution)
@@ -934,7 +966,10 @@ impl VulkanViewport {
                             ],
                         }))
                     }));
-                let vertices = self.vertex_buffer(batch, batch_revision);
+                let vertices = resident
+                    .get(&batch.cache_key)
+                    .cloned()
+                    .unwrap_or_else(|| self.vertex_buffer(batch, batch_revision));
                 live_vertex_buffers.insert(batch.cache_key);
                 pass.set_bind_group(1, texture_group.as_ref(), &[]);
                 pass.set_vertex_buffer(0, vertices.as_ref().slice(..));
@@ -1033,6 +1068,7 @@ impl VulkanViewport {
     fn render_gpu_shadow_maps(
         &mut self,
         batches: &[GpuBatch],
+        resident: &HashMap<u64, Arc<wgpu::Buffer>>,
         lights: &[ViewportLight],
         global_resolution: u32,
         filter_radius: usize,
@@ -1050,7 +1086,13 @@ impl VulkanViewport {
             if self.gpu_shadow_key != Some(key) {
                 let started = Instant::now();
                 let metadata = directional_metadata(batches, global_resolution, filter_radius);
-                self.render_gpu_directional_shadow(batches, &metadata, key, batch_revision)?;
+                self.render_gpu_directional_shadow(
+                    batches,
+                    resident,
+                    &metadata,
+                    key,
+                    batch_revision,
+                )?;
                 self.last_directional_shadow_time = started.elapsed();
                 self.gpu_directional_metadata = Some(metadata);
                 self.gpu_shadow_key = Some(key);
@@ -1076,7 +1118,14 @@ impl VulkanViewport {
             if self.gpu_point_shadow_key != Some(point_key) {
                 let started = Instant::now();
                 let points = point_metadata(lights, filter_radius);
-                self.render_gpu_point_shadows(batches, lights, &points, point_key, batch_revision)?;
+                self.render_gpu_point_shadows(
+                    batches,
+                    resident,
+                    lights,
+                    &points,
+                    point_key,
+                    batch_revision,
+                )?;
                 self.last_point_shadow_time = started.elapsed();
                 self.gpu_point_metadata = Some(points);
                 self.gpu_point_shadow_key = Some(point_key);
@@ -1092,6 +1141,7 @@ impl VulkanViewport {
     fn render_gpu_directional_shadow(
         &mut self,
         batches: &[GpuBatch],
+        resident: &HashMap<u64, Arc<wgpu::Buffer>>,
         metadata: &DirectionalShadowMap,
         key: u64,
         _batch_revision: u64,
@@ -1115,11 +1165,6 @@ impl VulkanViewport {
         let color_view = Arc::clone(&self.shadow_cache.as_ref().unwrap().4);
         let depth = self.shadow_depth_target(resolution, resolution);
         let (vertex_count, shadow_vertices) = self.shadow_vertices(batches);
-        self.queue.write_buffer(
-            &self.shadow_draw_indirect,
-            0,
-            bytemuck::cast_slice(&[vertex_count, 1_u32, 0, 0]),
-        );
         let timestamp_writes = self.timestamp_profiler.as_ref().and_then(|profiler| {
             profiler
                 .active_readback
@@ -1161,7 +1206,13 @@ impl VulkanViewport {
             pass.set_pipeline(&self.directional_shadow_pipeline);
             pass.set_bind_group(0, &self.shadow_uniform_groups[self.shadow_frame_slot], &[0]);
             pass.set_vertex_buffer(0, shadow_vertices.slice(..));
-            pass.draw_indirect(&self.shadow_draw_indirect, 0);
+            pass.draw(0..vertex_count, 0..1);
+            for batch in batches.iter().filter(|batch| batch.casts_shadows) {
+                if let Some(buffer) = resident.get(&batch.cache_key) {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..batch.vertices.len() as u32, 0..1);
+                }
+            }
         }
         self.pending_shadow_commands.push(encoder.finish());
         Ok(())
@@ -1170,6 +1221,7 @@ impl VulkanViewport {
     fn render_gpu_point_shadows(
         &mut self,
         batches: &[GpuBatch],
+        resident: &HashMap<u64, Arc<wgpu::Buffer>>,
         lights: &[ViewportLight],
         metadata: &PointShadowAtlas,
         key: u64,
@@ -1228,14 +1280,7 @@ impl VulkanViewport {
         }
         self.point_shadow_cpu_timings.uniform_write = uniform_started.elapsed();
         let geometry_started = Instant::now();
-        let (_vertex_count, shadow_vertices) = self.shadow_vertices(batches);
-        if let Some((_, _, count)) = &self.shadow_vertex_buffer {
-            self.queue.write_buffer(
-                &self.shadow_draw_indirect,
-                0,
-                bytemuck::cast_slice(&[*count, uniforms.len() as u32, 0, 0]),
-            );
-        }
+        let (vertex_count, shadow_vertices) = self.shadow_vertices(batches);
         self.point_shadow_cpu_timings.geometry_lookup = geometry_started.elapsed();
         let timestamp_writes = self.timestamp_profiler.as_ref().and_then(|profiler| {
             profiler
@@ -1278,7 +1323,14 @@ impl VulkanViewport {
             pass.set_pipeline(&self.point_shadow_pipeline);
             pass.set_bind_group(0, &self.shadow_uniform_groups[self.shadow_frame_slot], &[0]);
             pass.set_vertex_buffer(0, shadow_vertices.slice(..));
-            pass.draw_indirect(&self.shadow_draw_indirect, 0);
+            let views = uniforms.len() as u32;
+            pass.draw(0..vertex_count, 0..views);
+            for batch in batches.iter().filter(|batch| batch.casts_shadows) {
+                if let Some(buffer) = resident.get(&batch.cache_key) {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..batch.vertices.len() as u32, 0..views);
+                }
+            }
         }
         self.pending_shadow_commands.push(encoder.finish());
         self.point_shadow_cpu_timings.pass_and_finish = pass_started.elapsed();
@@ -1305,7 +1357,9 @@ impl VulkanViewport {
     fn shadow_vertices(&mut self, batches: &[GpuBatch]) -> (u32, Arc<wgpu::Buffer>) {
         let caster_batches = batches
             .iter()
-            .filter(|batch| batch.casts_shadows && !batch.vertices.is_empty())
+            .filter(|batch| {
+                batch.casts_shadows && !batch.vertices.is_empty() && batch.deformation.is_none()
+            })
             .collect::<Vec<_>>();
         let mut offset = 0_usize;
         let signature = caster_batches
@@ -1313,7 +1367,7 @@ impl VulkanViewport {
             .map(|batch| {
                 let entry = (
                     batch.cache_key,
-                    batch.content_revision,
+                    batch.shadow_revision,
                     offset,
                     batch.vertices.len(),
                 );
@@ -1375,11 +1429,6 @@ impl VulkanViewport {
                 }),
         );
         let count = vertices.len() as u32;
-        self.queue.write_buffer(
-            &self.shadow_draw_indirect,
-            0,
-            bytemuck::cast_slice(&[count, 1_u32, 0, 0]),
-        );
         self.shadow_vertex_buffer = Some((signature, Arc::clone(&buffer), count));
         let elapsed = started.elapsed();
         self.last_resource_upload_time += elapsed;
@@ -1876,7 +1925,11 @@ fn shadow_geometry_key(batches: &[GpuBatch]) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, batch| {
             hash.rotate_left(9)
                 ^ batch.cache_key
-                ^ batch.content_revision.rotate_left(23)
+                ^ batch.shadow_revision.rotate_left(23)
+                ^ batch
+                    .deformation
+                    .as_ref()
+                    .map_or(0, |body| body.revision().rotate_left(37))
                 ^ (batch.vertices.len() as u64).rotate_left(41)
         })
 }
@@ -2079,6 +2132,7 @@ mod tests {
         let mut batch = GpuBatch {
             cache_key: 7,
             content_revision: 11,
+            shadow_revision: 11,
             object_id: zerofps_core::NodeId {
                 slot: 1,
                 generation: 0,
@@ -2091,12 +2145,14 @@ mod tests {
             texture: None,
             gpu_texture: None,
             transparent: false,
+            deformation: None,
             vertices: vec![vertex],
         };
         let original = shadow_geometry_key(std::slice::from_ref(&batch));
         batch.texture_cache_key = 99;
-        assert_eq!(original, shadow_geometry_key(std::slice::from_ref(&batch)));
         batch.content_revision += 1;
+        assert_eq!(original, shadow_geometry_key(std::slice::from_ref(&batch)));
+        batch.shadow_revision += 1;
         assert_ne!(original, shadow_geometry_key(std::slice::from_ref(&batch)));
     }
 
@@ -2124,6 +2180,7 @@ mod tests {
         let batches = [GpuBatch {
             cache_key: 1,
             content_revision: 1,
+            shadow_revision: 1,
             object_id: zerofps_core::NodeId {
                 slot: 0,
                 generation: 0,
@@ -2136,6 +2193,7 @@ mod tests {
             texture: Some(texture),
             gpu_texture: None,
             transparent: false,
+            deformation: None,
             vertices: vec![
                 vertex(-1.0, -1.0, [1.0; 4]),
                 vertex(1.0, -1.0, [1.0; 4]),
