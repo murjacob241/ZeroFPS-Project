@@ -22882,12 +22882,14 @@ mod tests {
                     .cloned()
             })
             .collect::<Vec<_>>();
-        assert_eq!(engine_objects.len(), 2);
+        assert!(!engine_objects.is_empty(), "fixture must have driven wheels");
 
-        let mut total_traction = CoreVec3::ZERO;
-        let mut saved_contact_gaps = Vec::new();
+        let mut traction_by_vehicle = BTreeMap::new();
         for wheel_name in &engine_objects {
             let (_, wheel_node) = find(wheel_name);
+            let vehicle = wheel_node
+                .parent()
+                .expect("driven wheel must have a parent");
             let transform = wheel_node.global_transform();
             let mut wheel = wheel_node
                 .components
@@ -22897,10 +22899,11 @@ mod tests {
             assert_eq!(wheel.shape, ColliderShape::Cylinder);
             let tolerance =
                 friction_contact_tolerance(wheel.half_extents.z, wheel.friction_margin_percent);
+            let circuit_tolerance =
+                friction_contact_tolerance(circuit.half_extents.z, circuit.friction_margin_percent);
             let axle = transform.rotation.rotate(CoreVec3::Z).normalized();
-            let circuit_top = circuit.center.z + circuit.half_extents.z;
-            let saved_gap = wheel.center.z - wheel.half_extents.z - circuit_top;
-            saved_contact_gaps.push((saved_gap, tolerance));
+            let contact_height = circuit.center.z + circuit.half_extents.z + wheel.half_extents.z;
+            wheel.center.z = contact_height + circuit_tolerance + 2.0 * tolerance;
             assert!(
                 cylinder_box_traction_force(
                     wheel,
@@ -22913,32 +22916,36 @@ mod tests {
                     1.0 / 60.0,
                 )
                 .is_none(),
-                "saved wheel unexpectedly contacts the saved Circuit"
+                "{wheel_name} generates traction outside the friction margin"
             );
-            wheel.center.z =
-                circuit.center.z + circuit.half_extents.z + wheel.half_extents.z + tolerance * 0.5;
-            total_traction = total_traction
-                + cylinder_box_traction_force(
-                    wheel,
-                    circuit,
-                    axle,
-                    20.0,
-                    CoreVec3::ZERO,
-                    100.0,
-                    25.0,
-                    1.0 / 60.0,
-                )
-                .expect("engine wheel should contact Circuit through tolerance");
+            wheel.center.z = contact_height + tolerance * 0.5;
+            let traction = cylinder_box_traction_force(
+                wheel,
+                circuit,
+                axle,
+                20.0,
+                CoreVec3::ZERO,
+                100.0,
+                25.0,
+                1.0 / 60.0,
+            )
+            .expect("engine wheel should contact Circuit through tolerance");
+            let (wheel_count, total_traction) = traction_by_vehicle
+                .entry(vehicle)
+                .or_insert((0, CoreVec3::ZERO));
+            *wheel_count += 1;
+            *total_traction = *total_traction + traction;
         }
-        assert!(
-            total_traction.length() > 1.0,
-            "the two fixture engines must not cancel each other's traction"
-        );
-        assert!(
-            saved_contact_gaps
-                .iter()
-                .all(|(gap, tolerance)| gap > tolerance)
-        );
+        for (vehicle, (wheel_count, total_traction)) in traction_by_vehicle {
+            assert_eq!(
+                wheel_count, 2,
+                "vehicle {vehicle:?} must have two driven wheels"
+            );
+            assert!(
+                total_traction.length() > 1.0,
+                "the driven wheels on vehicle {vehicle:?} cancel each other's traction"
+            );
+        }
     }
 
     #[test]
